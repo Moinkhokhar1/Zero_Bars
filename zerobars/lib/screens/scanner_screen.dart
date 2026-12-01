@@ -12,7 +12,7 @@ import '../services/api_service.dart';
 const _scrim = Color(0xFF14141A);
 const _textOnDark = Colors.white;
 const _mutedOnDark = Color(0xFFA3A3AC);
-const _purple = Color(0xFF534AB7);
+const _purple = Color(0xFF7C3AED);
 
 class ScannerScreen extends StatefulWidget {
   const ScannerScreen({super.key});

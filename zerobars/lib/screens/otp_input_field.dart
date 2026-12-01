@@ -1,26 +1,3 @@
-// otp_input_field.dart
-//
-// OTP box row backed by ONE real, invisible TextField — not one TextField
-// per digit.
-//
-// Why: the previous per-box version tried to catch Backspace-on-an-empty-box
-// with Focus.onKeyEvent / a hardware key listener. That only ever sees
-// hardware key events. On iOS, the on-screen keyboard's delete key is NOT a
-// hardware key event — it goes straight through the text-input channel — so
-// that handler silently never fired there. That's why backspace still
-// looked broken on the iPhone in the screenshots even after adding it.
-//
-// Fix: keep the whole code in a single TextEditingController, on a single
-// TextField stretched invisibly over the row. The N boxes are pure display,
-// painted from that one string. Backspace, forward typing, paste, and SMS
-// autofill are then all just normal single-field text editing — the same
-// code path Flutter already gets right on every platform, so there's no
-// platform-specific "catch the key" trick to get wrong.
-//
-// Usage: give it a length and an onCompleted callback. Call `.clear()` on
-// the controller to reset (e.g. on "Resend OTP"), and `.shakeError()` /
-// `.showSuccess()` to react to a verify result.
-
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';

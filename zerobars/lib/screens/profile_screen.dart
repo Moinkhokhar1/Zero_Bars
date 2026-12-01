@@ -1,9 +1,9 @@
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
-import 'package:zerobars/screens/login_screen.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:screenshot/screenshot.dart';
@@ -12,14 +12,267 @@ import 'package:path_provider/path_provider.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:gal/gal.dart';
-import 'dart:convert';
 import '../services/offline_wallet_service.dart';
+import '../services/app_lock_service.dart';
+import '../services/storage_service.dart';
 import '../providers/auth_provider.dart';
 import '../providers/theme_provider.dart';
-import '../app_colors.dart';
 import '../models/wallet.dart';
 import 'home_screen.dart';
-import 'scanner_screen.dart';
+
+// ─────────────────────────────────────────────────────────────────────────────
+// ZeroBars tokens (ZB-DS v1.0). Same set as the other restyled screens; move
+// into one shared zb_tokens.dart when convenient.
+// ─────────────────────────────────────────────────────────────────────────────
+class _Zb {
+  const _Zb(this.dark);
+  final bool dark;
+
+  static const volt = Color(0xFFC6F36B);
+  static const ink = Color(0xFF0E151C);
+
+  Color get canvas => dark ? const Color(0xFF0B1117) : const Color(0xFFF5F6F2);
+  Color get surface => dark ? const Color(0xFF121A22) : const Color(0xFFFFFFFF);
+  Color get sunken => dark ? const Color(0xFF070B0F) : const Color(0xFFECEEE8);
+  Color get textPrimary =>
+      dark ? const Color(0xFFEEF1EC) : const Color(0xFF0E151C);
+  Color get textSecondary =>
+      dark ? const Color(0xFFB7BFC6) : const Color(0xFF3A4653);
+  Color get textMuted =>
+      dark ? const Color(0xFF8E979F) : const Color(0xFF646C73);
+  Color get hairline =>
+      dark ? const Color(0xFF26323D) : const Color(0xFFE2E4DE);
+  Color get strong => dark ? const Color(0xFF3A4653) : const Color(0xFFC9CDC4);
+  Color get actionPrimary =>
+      dark ? const Color(0xFFEEF1EC) : const Color(0xFF0E151C);
+  Color get failed => dark ? const Color(0xFFFF8A7A) : const Color(0xFFB42318);
+  Color get toastBg => dark ? const Color(0xFF1A242E) : const Color(0xFF0E151C);
+}
+
+TextStyle _ts(double size, FontWeight w, Color color,
+    {double? h, double ls = 0, bool mono = false}) =>
+    TextStyle(
+      fontFamily: mono ? 'GeistMono' : 'Geist',
+      fontFamilyFallback: const ['Inter', 'Roboto'],
+      fontSize: size,
+      fontWeight: w,
+      color: color,
+      height: h != null ? h / size : null,
+      letterSpacing: ls,
+      fontFeatures: const [ui.FontFeature.tabularFigures()],
+    );
+
+_Zb _zOf(BuildContext context) =>
+    _Zb(context.read<ThemeProvider>().isDark);
+
+// Indian grouping; paise only when non-zero.
+String _group(String digits) {
+  if (digits.length <= 3) return digits;
+  final last3 = digits.substring(digits.length - 3);
+  var rest = digits.substring(0, digits.length - 3);
+  final parts = <String>[];
+  while (rest.length > 2) {
+    parts.insert(0, rest.substring(rest.length - 2));
+    rest = rest.substring(0, rest.length - 2);
+  }
+  if (rest.isNotEmpty) parts.insert(0, rest);
+  return '${parts.join(',')},$last3';
+}
+
+String _money(num v) {
+  final d = v.toDouble();
+  if ((d - d.truncateToDouble()).abs() < 0.005) {
+    return '₹${_group(d.truncate().toString())}';
+  }
+  final s = d.toStringAsFixed(2).split('.');
+  return '₹${_group(s[0])}.${s[1]}';
+}
+
+// ── Shared UI bits ───────────────────────────────────────────────────────────
+
+void _toast(BuildContext context, String message) {
+  final z = _zOf(context);
+  ScaffoldMessenger.of(context)
+    ..hideCurrentSnackBar()
+    ..showSnackBar(SnackBar(
+      content: Text(message,
+          style: _ts(15, FontWeight.w500, const Color(0xFFEEF1EC), h: 22)),
+      backgroundColor: z.toastBg,
+      behavior: SnackBarBehavior.floating,
+      elevation: 0,
+      margin: const EdgeInsets.fromLTRB(20, 0, 20, 16),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      duration: const Duration(seconds: 2),
+    ));
+}
+
+enum _Kind { money, primary, secondary, tertiary, destructive }
+
+class _Btn extends StatelessWidget {
+  const _Btn({
+    required this.z,
+    required this.label,
+    required this.kind,
+    this.onPressed,
+    this.loading = false,
+  });
+  final _Zb z;
+  final String label;
+  final _Kind kind;
+  final VoidCallback? onPressed;
+  final bool loading;
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = onPressed != null && !loading;
+    Color? bg;
+    Color fg;
+    BorderSide? border;
+    switch (kind) {
+      case _Kind.money:
+        bg = enabled || loading ? _Zb.volt : z.sunken;
+        fg = enabled || loading ? _Zb.ink : z.textMuted;
+      case _Kind.primary:
+        bg = enabled || loading ? z.actionPrimary : z.sunken;
+        fg = enabled || loading ? _Zb.ink : z.textMuted;
+      case _Kind.secondary:
+        fg = enabled ? z.textPrimary : z.textMuted;
+        border = BorderSide(color: enabled ? z.actionPrimary : z.hairline);
+      case _Kind.tertiary:
+        fg = enabled ? z.textPrimary : z.textMuted;
+      case _Kind.destructive:
+        fg = z.failed;
+        border = BorderSide(color: z.failed);
+    }
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      label: label,
+      child: Material(
+        color: bg ?? Colors.transparent,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          onTap: enabled ? onPressed : null,
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            width: double.infinity,
+            height: kind == _Kind.tertiary ? 48 : 52,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: border == null ? null : Border.fromBorderSide(border),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                if (loading) ...[
+                  SizedBox(
+                      width: 18,
+                      height: 18,
+                      child:
+                      CircularProgressIndicator(strokeWidth: 2, color: fg)),
+                  const SizedBox(width: 10),
+                ],
+                Text(label, style: _ts(17, FontWeight.w600, fg, h: 22)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+Future<T?> _showSheet<T>(BuildContext context, WidgetBuilder builder) {
+  final z = _zOf(context);
+  return showModalBottomSheet<T>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: z.surface,
+    barrierColor: const Color(0x7A0E151C),
+    elevation: 0,
+    shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+    builder: builder,
+  );
+}
+
+Widget _grabber(_Zb z) => Center(
+  child: Container(
+    width: 36,
+    height: 4,
+    margin: const EdgeInsets.only(top: 12, bottom: 8),
+    decoration: BoxDecoration(
+        color: z.strong, borderRadius: BorderRadius.circular(4)),
+  ),
+);
+
+// Calm notice dialog that answers: what happened · my money · what to do.
+Future<void> _showNotice(BuildContext context,
+    {required String title, required String body}) {
+  final z = _zOf(context);
+  return showDialog<void>(
+    context: context,
+    barrierColor: const Color(0x7A0E151C),
+    builder: (ctx) => Dialog(
+      backgroundColor: z.surface,
+      elevation: 0,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(title,
+                style: _ts(20, FontWeight.w600, z.textPrimary,
+                    h: 26, ls: -0.2)),
+            const SizedBox(height: 8),
+            Text(body,
+                style: _ts(15, FontWeight.w400, z.textSecondary, h: 22)),
+            const SizedBox(height: 24),
+            _Btn(
+                z: z,
+                label: 'Got it',
+                kind: _Kind.primary,
+                onPressed: () => Navigator.pop(ctx)),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
+Widget _sectionLabel(_Zb z, String text) => Text(text,
+    style: _ts(11, FontWeight.w600, z.textMuted, h: 14, ls: 1.3, mono: true));
+
+Widget _ledgerRow(_Zb z, String label, String value,
+    {bool mono = false, bool last = false}) {
+  return Container(
+    constraints: const BoxConstraints(minHeight: 56),
+    padding: const EdgeInsets.symmetric(vertical: 14),
+    decoration: BoxDecoration(
+      border: last ? null : Border(bottom: BorderSide(color: z.hairline)),
+    ),
+    child: Row(
+      children: [
+        Text(label, style: _ts(15, FontWeight.w400, z.textMuted, h: 22)),
+        const SizedBox(width: 16),
+        Expanded(
+          child: Text(value,
+              textAlign: TextAlign.right,
+              style: mono
+                  ? _ts(15, FontWeight.w400, z.textPrimary, h: 20, mono: true)
+                  : _ts(17, FontWeight.w600, z.textPrimary, h: 22)),
+        ),
+      ],
+    ),
+  );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Profile
+// ─────────────────────────────────────────────────────────────────────────────
 
 class ProfileScreen extends StatefulWidget {
   const ProfileScreen({super.key});
@@ -30,22 +283,16 @@ class ProfileScreen extends StatefulWidget {
 
 class _ProfileScreenState extends State<ProfileScreen> {
   final ScreenshotController _screenshotController = ScreenshotController();
-  // Dedicated controller backed by an always-mounted (offstage) widget so
-  // "Share QR code" works from the profile list row too, not only from
-  // inside the full-screen QR viewer where a Screenshot widget happens
-  // to be on screen.
+  // Always-mounted, painted (NOT Offstage) share target, parked off-screen.
   final GlobalKey _shareCaptureKey = GlobalKey();
   final ImagePicker _imagePicker = ImagePicker();
   File? _profileImage;
 
-  // FIX: this used to be one fixed key ('profile_image_path') and one fixed
-  // filename ('profile_photo.jpg') shared by every account on the device.
-  // Whoever logged in last would overwrite the same file, so a new account
-  // on the same device would see the previous account's photo (or vice
-  // versa). Both the pref key AND the file on disk are now namespaced by
-  // the current user's id — this key format matches HomeScreen's
-  // `_profileImageKey`, since both screens must agree on where the photo
-  // for a given account lives.
+  bool _biometricEnabled = false;
+  bool _bioSupported = false;
+  bool _bioBusy = false;
+
+  // Per-user pref key + filename (must match HomeScreen's key format).
   String _profileImageKey(String userId) => 'profile_image_path_$userId';
 
   String? _resolveUserId() {
@@ -57,9 +304,101 @@ class _ProfileScreenState extends State<ProfileScreen> {
   void initState() {
     super.initState();
     _loadSavedImage();
+    _loadBiometricState();
   }
 
-  // ── Persistence / image handling ────────────────────────────────────────
+  // ── Biometric lock ─────────────────────────────────────────────────────────
+
+  Future<void> _loadBiometricState() async {
+    final enabled = await AppLockService.instance.isBiometricEnabled();
+    final supported = await AppLockService.instance.canUseBiometrics();
+    if (mounted) {
+      setState(() {
+        _biometricEnabled = enabled;
+        _bioSupported = supported;
+      });
+    }
+  }
+
+  Future<void> _toggleBiometric(bool turnOn) async {
+    if (_bioBusy) return;
+    setState(() => _bioBusy = true);
+
+    if (turnOn) {
+      if (!_bioSupported) {
+        setState(() => _bioBusy = false);
+        if (mounted) {
+          _showNotice(context,
+              title: 'Biometrics aren’t available',
+              body:
+              'This device doesn’t support biometrics, or none are set up. Your app lock is unchanged. Add a fingerprint or face in your phone’s settings, then try again.');
+        }
+        return;
+      }
+      final ok = await AppLockService.instance.authenticateWithBiometrics();
+      if (!mounted) return;
+      if (ok) {
+        await AppLockService.instance.setBiometricEnabled(true);
+        if (mounted) {
+          setState(() {
+            _biometricEnabled = true;
+            _bioBusy = false;
+          });
+        }
+      } else {
+        setState(() => _bioBusy = false);
+        _toast(context, 'Couldn’t verify. Biometric lock is still off.');
+      }
+    } else {
+      final z = _zOf(context);
+      final confirmed = await showDialog<bool>(
+        context: context,
+        barrierColor: const Color(0x7A0E151C),
+        builder: (ctx) => Dialog(
+          backgroundColor: z.surface,
+          elevation: 0,
+          insetPadding: const EdgeInsets.symmetric(horizontal: 20),
+          shape:
+          RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('Turn off biometric unlock?',
+                    style: _ts(20, FontWeight.w600, z.textPrimary,
+                        h: 26, ls: -0.2)),
+                const SizedBox(height: 8),
+                Text('You’ll use your PIN to unlock the app instead.',
+                    style:
+                    _ts(15, FontWeight.w400, z.textSecondary, h: 22)),
+                const SizedBox(height: 24),
+                _Btn(
+                    z: z,
+                    label: 'Turn off',
+                    kind: _Kind.primary,
+                    onPressed: () => Navigator.pop(ctx, true)),
+                const SizedBox(height: 8),
+                _Btn(
+                    z: z,
+                    label: 'Cancel',
+                    kind: _Kind.tertiary,
+                    onPressed: () => Navigator.pop(ctx, false)),
+              ],
+            ),
+          ),
+        ),
+      );
+      if (confirmed == true) {
+        await AppLockService.instance.setBiometricEnabled(false);
+        if (mounted) setState(() => _biometricEnabled = false);
+      }
+      if (mounted) setState(() => _bioBusy = false);
+    }
+  }
+
+  // ── Photo persistence ──────────────────────────────────────────────────────
 
   Future<void> _loadSavedImage() async {
     final userId = _resolveUserId();
@@ -67,7 +406,6 @@ class _ProfileScreenState extends State<ProfileScreen> {
       if (mounted) setState(() => _profileImage = null);
       return;
     }
-
     final prefs = await SharedPreferences.getInstance();
     final path = prefs.getString(_profileImageKey(userId));
     if (path != null) {
@@ -95,142 +433,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   Future<File> _persistImage(String userId, File tempFile) async {
     final appDir = await getApplicationDocumentsDirectory();
-    // Per-user filename — this is the part the earlier fix in HomeScreen
-    // was still missing. Even with a per-user pref key, every account was
-    // still writing to the same physical file ('profile_photo.jpg'), so
-    // the file's contents got overwritten by whichever account uploaded a
-    // photo most recently, corrupting the "old" account's saved path too.
     final permanent = File('${appDir.path}/profile_photo_$userId.jpg');
     return tempFile.copy(permanent.path);
-  }
-
-  Future<void> _handleShare() async {
-    try {
-      // The share target is always mounted in the widget tree. Capture its
-      // RepaintBoundary directly instead of using ScreenshotController.
-      final boundaryContext = _shareCaptureKey.currentContext;
-
-      if (boundaryContext == null) {
-        debugPrint("QR share target is not mounted");
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text("Couldn't prepare QR code to share"),
-            ),
-          );
-        }
-        return;
-      }
-
-      final renderObject = boundaryContext.findRenderObject();
-
-      if (renderObject is! RenderRepaintBoundary) {
-        debugPrint(
-          "QR share target is not a RenderRepaintBoundary: "
-          "${renderObject.runtimeType}",
-        );
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text("Couldn't prepare QR code to share"),
-            ),
-          );
-        }
-        return;
-      }
-
-      final boundary = renderObject;
-
-      // Make sure Flutter has painted the target before calling toImage().
-      await WidgetsBinding.instance.endOfFrame;
-
-      if (boundary.debugNeedsPaint) {
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-        await WidgetsBinding.instance.endOfFrame;
-      }
-
-      final image = await boundary.toImage(pixelRatio: 3.0);
-
-      final byteData = await image.toByteData(
-        format: ui.ImageByteFormat.png,
-      );
-
-      image.dispose();
-
-      if (byteData == null) {
-        debugPrint("Failed to convert QR image to PNG bytes");
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text("Couldn't prepare QR code to share"),
-            ),
-          );
-        }
-        return;
-      }
-
-      final imageBytes = byteData.buffer.asUint8List();
-
-      final dir = await getTemporaryDirectory();
-
-      final file = File(
-        '${dir.path}/zerobars_qr_share_${DateTime.now().millisecondsSinceEpoch}.png',
-      );
-
-      await file.writeAsBytes(imageBytes, flush: true);
-
-      if (!await file.exists()) {
-        throw Exception("QR share file was not created");
-      }
-
-      if (!mounted) return;
-
-      final size = MediaQuery.of(context).size;
-
-      final result = await Share.shareXFiles(
-        [
-          XFile(
-            file.path,
-            mimeType: 'image/png',
-            name: 'zerobars_qr.png',
-          ),
-        ],
-        text: 'Scan to pay me on ZeroBars',
-        sharePositionOrigin: Rect.fromCenter(
-          center: Offset(
-            size.width / 2,
-            size.height * 0.75,
-          ),
-          width: 200,
-          height: 50,
-        ),
-      );
-
-      if (result.status == ShareResultStatus.dismissed) {
-        debugPrint("Share sheet dismissed by user");
-      }
-    } catch (e, stackTrace) {
-      debugPrint("QR Share error: $e");
-      debugPrintStack(stackTrace: stackTrace);
-
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text("Couldn't share QR code. Try again."),
-          ),
-        );
-      }
-    }
   }
 
   Future<void> _pickImage(ImageSource source) async {
     final userId = _resolveUserId();
     if (userId == null) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Please log in again to set a photo")),
-        );
-      }
+      _showNotice(context,
+          title: 'Log in again to set a photo',
+          body:
+          'We couldn’t find your session. Your photo and money are untouched. Log in again, then retry.');
       return;
     }
     try {
@@ -246,6 +459,7 @@ class _ProfileScreenState extends State<ProfileScreen> {
       if (mounted) setState(() => _profileImage = permanent);
     } catch (e) {
       debugPrint("Image pick error: $e");
+      if (mounted) _toast(context, 'Couldn’t set that photo. Try another.');
     }
   }
 
@@ -256,247 +470,129 @@ class _ProfileScreenState extends State<ProfileScreen> {
         if (await _profileImage!.exists()) await _profileImage!.delete();
       } catch (_) {}
     }
-    if (userId != null) {
-      await _clearImagePath(userId);
-    }
+    if (userId != null) await _clearImagePath(userId);
     if (mounted) setState(() => _profileImage = null);
   }
 
+  // ── Share QR (captures the always-mounted target) ──────────────────────────
+
+  Future<void> _handleShare() async {
+    try {
+      final boundaryContext = _shareCaptureKey.currentContext;
+      if (boundaryContext == null) {
+        if (mounted) _toast(context, 'Couldn’t prepare your QR code. Try again.');
+        return;
+      }
+      final renderObject = boundaryContext.findRenderObject();
+      if (renderObject is! RenderRepaintBoundary) {
+        if (mounted) _toast(context, 'Couldn’t prepare your QR code. Try again.');
+        return;
+      }
+      final boundary = renderObject;
+
+      await WidgetsBinding.instance.endOfFrame;
+      if (boundary.debugNeedsPaint) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await WidgetsBinding.instance.endOfFrame;
+      }
+
+      final image = await boundary.toImage(pixelRatio: 3.0);
+      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+      image.dispose();
+
+      if (byteData == null) {
+        if (mounted) _toast(context, 'Couldn’t prepare your QR code. Try again.');
+        return;
+      }
+
+      final dir = await getTemporaryDirectory();
+      final file = File(
+          '${dir.path}/zerobars_qr_share_${DateTime.now().millisecondsSinceEpoch}.png');
+      await file.writeAsBytes(byteData.buffer.asUint8List(), flush: true);
+      if (!await file.exists()) throw Exception("QR share file was not created");
+      if (!mounted) return;
+
+      final size = MediaQuery.of(context).size;
+      final result = await Share.shareXFiles(
+        [XFile(file.path, mimeType: 'image/png', name: 'zerobars_qr.png')],
+        text: 'Scan to pay me on ZeroBars',
+        sharePositionOrigin: Rect.fromCenter(
+          center: Offset(size.width / 2, size.height * 0.75),
+          width: 200,
+          height: 50,
+        ),
+      );
+      if (result.status == ShareResultStatus.dismissed) {
+        debugPrint("Share sheet dismissed by user");
+      }
+    } catch (e, stackTrace) {
+      debugPrint("QR Share error: $e");
+      debugPrintStack(stackTrace: stackTrace);
+      if (mounted) _toast(context, 'Couldn’t share your QR code. Try again.');
+    }
+  }
+
+  // ── Sign out ───────────────────────────────────────────────────────────────
+
   Future<void> _handleLogout() async {
     final auth = context.read<AuthProvider>();
+    final user = auth.user;
+    final hasLockedBalance = (user?.wallet?.lockedBalance ?? 0) > 0;
 
-    final hasLockedBalance = (auth.user?.wallet?.lockedBalance ?? 0) > 0;
+    // Read the queue the same way PendingScreen does so the two always agree.
+    final senderId = user?.wallet?.extra['user_id']?.toString() ?? user?.id;
+    var pendingCount = 0;
+    if (senderId != null) {
+      try {
+        final data =
+        await StorageService.getItem("pending_transactions_$senderId");
+        if (data != null) pendingCount = (jsonDecode(data) as List).length;
+      } catch (e) {
+        debugPrint('PENDING READ ERROR: $e');
+      }
+    }
 
-    final prefs = await SharedPreferences.getInstance();
-    final key = "pending_transactions_${auth.user?.id}";
-    final pending = prefs.getStringList(key) ?? [];
-    final hasPendingTransactions = pending.isNotEmpty;
-
-    if (hasLockedBalance || hasPendingTransactions) {
+    if (hasLockedBalance || pendingCount > 0) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text("Please sync all offline payments before logging out."),
-        ),
+      await _showNotice(
+        context,
+        title: 'Sync your payments first',
+        body:
+        'Some offline payments haven’t synced yet, so signing out now could leave them unsent. Your money is safe and still held. Connect to the internet, let them sync, then sign out.',
       );
       return;
     }
 
     await auth.logout();
-
     if (!mounted) return;
     Navigator.of(context).popUntil((route) => route.isFirst);
   }
 
-  // ── Offline wallet recharge ──────────────────────────────────────────
+  // ── Offline wallet recharge ────────────────────────────────────────────────
 
-  Future<void> _showOfflineWalletSheet(AppColors c) async {
+  Future<void> _showOfflineWalletSheet() async {
     final auth = context.read<AuthProvider>();
     final wallet = auth.user?.wallet;
     if (wallet == null) return;
 
-    final availableBalance =
-    (wallet.balance - wallet.lockedBalance).clamp(0, wallet.balance);
-    final controller = TextEditingController();
-    bool isSubmitting = false;
-
-    await showModalBottomSheet(
-      context: context,
-      backgroundColor: c.surface,
-      isScrollControlled: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+    final z = _zOf(context);
+    // The sheet owns (and disposes) its own TextEditingController, so it is
+    // never touched while the sheet's close animation is still rebuilding.
+    final added = await _showSheet<num>(
+      context,
+          (_) => _RechargeSheet(
+        z: z,
+        wallet: wallet,
+        onWalletUpdated: auth.setUserWallet,
       ),
-      builder: (sheetContext) {
-        return StatefulBuilder(
-          builder: (sheetContext, setSheetState) {
-            return Padding(
-              padding: EdgeInsets.only(
-                left: 20,
-                right: 20,
-                top: 20,
-                bottom: MediaQuery.of(sheetContext).viewInsets.bottom + 20,
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Center(
-                    child: Container(
-                      width: 36,
-                      height: 4,
-                      margin: const EdgeInsets.only(bottom: 16),
-                      decoration: BoxDecoration(
-                        color: c.border,
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                    ),
-                  ),
-                  Text(
-                    "Offline wallet",
-                    style: TextStyle(
-                        fontSize: 17, fontWeight: FontWeight.w700, color: c.textPrimary),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    "Recharge it from your main balance to spend offline. "
-                        "This is a real transaction — the amount is debited "
-                        "from your balance right now, so it's never lost or "
-                        "duplicated even if this device is lost before you sync.",
-                    style: TextStyle(fontSize: 13, color: c.textSecondary),
-                  ),
-                  const SizedBox(height: 16),
-                  Container(
-                    padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      color: c.bg,
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(color: c.border),
-                    ),
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text("Offline wallet balance",
-                                style: TextStyle(fontSize: 12, color: c.textSecondary)),
-                            const SizedBox(height: 4),
-                            Text(
-                              "₹${wallet.offlineBalance.toStringAsFixed(0)}",
-                              style: TextStyle(
-                                  fontSize: 20,
-                                  fontWeight: FontWeight.w700,
-                                  color: c.textPrimary),
-                            ),
-                          ],
-                        ),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Text("Main balance",
-                                style: TextStyle(fontSize: 12, color: c.textSecondary)),
-                            const SizedBox(height: 4),
-                            Text(
-                              "₹${availableBalance.toStringAsFixed(0)}",
-                              style: TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w600,
-                                  color: c.textSecondary),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  TextField(
-                    controller: controller,
-                    keyboardType: const TextInputType.numberWithOptions(decimal: false),
-                    style: TextStyle(color: c.textPrimary, fontSize: 16),
-                    decoration: InputDecoration(
-                      prefixText: "₹ ",
-                      hintText: "Amount to recharge, e.g. 100",
-                      filled: true,
-                      fillColor: c.bg,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(14),
-                        borderSide: BorderSide(color: c.border),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  SizedBox(
-                    width: double.infinity,
-                    child: ElevatedButton(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: c.purple,
-                        padding: const EdgeInsets.symmetric(vertical: 14),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(28),
-                        ),
-                      ),
-                      onPressed: isSubmitting
-                          ? null
-                          : () async {
-                        final amount = num.tryParse(controller.text.trim());
-                        if (amount == null || amount <= 0) {
-                          ScaffoldMessenger.of(sheetContext).showSnackBar(
-                            const SnackBar(content: Text("Enter a valid amount")),
-                          );
-                          return;
-                        }
-                        if (amount > availableBalance) {
-                          ScaffoldMessenger.of(sheetContext).showSnackBar(
-                            SnackBar(
-                              content: Text(
-                                "You only have ₹${availableBalance.toStringAsFixed(0)} "
-                                    "in your main balance.",
-                              ),
-                            ),
-                          );
-                          return;
-                        }
-
-                        setSheetState(() => isSubmitting = true);
-
-                        // This is the actual server call — main balance is
-                        // debited and offline_balance is credited
-                        // atomically, right now, while we're online.
-                        final result = await OfflineWalletService.recharge(amount);
-
-                        setSheetState(() => isSubmitting = false);
-
-                        if (result["success"] == true) {
-                          final updatedWallet = result["wallet"] as Wallet;
-                          auth.setUserWallet(updatedWallet);
-                          if (sheetContext.mounted) Navigator.pop(sheetContext);
-                          if (mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  "₹${amount.toStringAsFixed(0)} added to your "
-                                      "offline wallet.",
-                                ),
-                              ),
-                            );
-                          }
-                        } else {
-                          if (sheetContext.mounted) {
-                            ScaffoldMessenger.of(sheetContext).showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                  result["message"]?.toString() ?? "Recharge failed",
-                                ),
-                              ),
-                            );
-                          }
-                        }
-                      },
-                      child: isSubmitting
-                          ? const SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          valueColor: AlwaysStoppedAnimation(Colors.white),
-                        ),
-                      )
-                          : const Text(
-                        "Recharge",
-                        style: TextStyle(
-                            color: Colors.white, fontWeight: FontWeight.w700, fontSize: 15),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            );
-          },
-        );
-      },
     );
+
+    if (added != null && mounted) {
+      _toast(context, '${_money(added)} added to your offline wallet.');
+    }
   }
+
+  // ── Sheets ─────────────────────────────────────────────────────────────────
 
   void _openPhotoViewer() {
     Navigator.of(context).push(
@@ -512,83 +608,88 @@ class _ProfileScreenState extends State<ProfileScreen> {
 
   void _copyToClipboard(String value, String label) {
     Clipboard.setData(ClipboardData(text: value));
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text("$label copied"), duration: const Duration(seconds: 1)),
-    );
+    _toast(context, '$label copied');
   }
 
-  // ── Bottom sheets ────────────────────────────────────────────────────
+  void _showPhotoSheet() {
+    final z = _zOf(context);
+    _showSheet<void>(context, (sheetContext) {
+      Widget option(String label, VoidCallback onTap, {Color? color}) =>
+          InkWell(
+            onTap: () {
+              Navigator.pop(sheetContext);
+              onTap();
+            },
+            child: Container(
+              height: 56,
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 20),
+              alignment: Alignment.centerLeft,
+              child: Text(label,
+                  style: _ts(17, FontWeight.w500, color ?? z.textPrimary,
+                      h: 22)),
+            ),
+          );
 
-  void _showImageSourceSheet(AppColors c) {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: c.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (_) => SafeArea(
+      return SafeArea(
         child: Column(
           mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const SizedBox(height: 8),
-            Container(
-              width: 36,
-              height: 4,
-              decoration: BoxDecoration(
-                color: c.border,
-                borderRadius: BorderRadius.circular(4),
-              ),
-            ),
+            _grabber(z),
             Padding(
-              padding: const EdgeInsets.symmetric(vertical: 16),
-              child: Text(
-                "Change photo",
-                style: TextStyle(
-                    fontSize: 15, fontWeight: FontWeight.w600, color: c.textPrimary),
-              ),
+              padding: const EdgeInsets.fromLTRB(20, 8, 20, 8),
+              child: Text('Profile photo',
+                  style: _ts(20, FontWeight.w600, z.textPrimary,
+                      h: 26, ls: -0.2)),
             ),
-            _sheetOption(
-              c: c,
-              icon: Icons.photo_library_outlined,
-              label: "Choose from gallery",
-              onTap: () {
-                Navigator.pop(context);
-                _pickImage(ImageSource.gallery);
-              },
-            ),
-            _sheetOption(
-              c: c,
-              icon: Icons.camera_alt_outlined,
-              label: "Take a photo",
-              onTap: () {
-                Navigator.pop(context);
-                _pickImage(ImageSource.camera);
-              },
-            ),
+            if (_profileImage != null) option('View photo', _openPhotoViewer),
+            option('Choose from gallery', () => _pickImage(ImageSource.gallery)),
+            option('Take a photo', () => _pickImage(ImageSource.camera)),
             if (_profileImage != null)
-              _sheetOption(
-                c: c,
-                icon: Icons.delete_outline_rounded,
-                label: "Remove photo",
-                color: c.dangerText,
-                onTap: () {
-                  Navigator.pop(context);
-                  _removeImage();
-                },
-              ),
+              option('Remove photo', _removeImage, color: z.failed),
             const SizedBox(height: 8),
           ],
         ),
-      ),
-    );
+      );
+    });
   }
 
-  void _openQrScreen(AppColors c, String qrValue, String userName, String userId) {
+  void _showAccountInfoSheet(String userName, String userEmail, String userId,
+      String memberSince) {
+    final z = _zOf(context);
+    _showSheet<void>(context, (_) {
+      return SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _grabber(z),
+              const SizedBox(height: 8),
+              Text('Account details',
+                  style: _ts(20, FontWeight.w600, z.textPrimary,
+                      h: 26, ls: -0.2)),
+              const SizedBox(height: 8),
+              _ledgerRow(z, 'Name', userName),
+              _ledgerRow(z, 'Email', userEmail.isNotEmpty ? userEmail : '—'),
+              _ledgerRow(z, 'Wallet ID', userId.isNotEmpty ? userId : '—',
+                  mono: true),
+              _ledgerRow(z, 'Member since', memberSince, last: true),
+            ],
+          ),
+        ),
+      );
+    });
+  }
+
+  void _openQrScreen(String qrValue, String userName, String userId,
+      String initials) {
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => _QrCodeScreen(
           screenshotController: _screenshotController,
-          profileImage: _profileImage,
           userName: userName,
           userId: userId,
           qrValue: qrValue,
@@ -598,90 +699,83 @@ class _ProfileScreenState extends State<ProfileScreen> {
     );
   }
 
-  void _showAccountInfoSheet(
-      AppColors c, String userName, String userEmail, String userId, String memberSince) {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: c.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      builder: (_) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(0, 12, 0, 8),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 36,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: c.border,
-                  borderRadius: BorderRadius.circular(4),
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 16),
-                child: Text(
-                  "Account details",
-                  style: TextStyle(
-                      fontSize: 15, fontWeight: FontWeight.w600, color: c.textPrimary),
-                ),
-              ),
-              _infoRow(c, "User name", userName),
-              _infoDivider(c),
-              _infoRow(c, "Email", userEmail.isNotEmpty ? userEmail : "—"),
-              _infoDivider(c),
-              _infoRow(c, "User ID", userId.isNotEmpty ? userId : "—"),
-              _infoDivider(c),
-              _infoRow(c, "Member since", memberSince),
-              const SizedBox(height: 8),
-            ],
-          ),
-        ),
+  // ── Build ──────────────────────────────────────────────────────────────────
+
+  Widget _avatar(_Zb z, String initials, {double size = 72}) {
+    return Container(
+      width: size,
+      height: size,
+      decoration:
+      BoxDecoration(color: z.actionPrimary, shape: BoxShape.circle),
+      clipBehavior: Clip.antiAlias,
+      child: _profileImage != null
+          ? Image.file(_profileImage!,
+          fit: BoxFit.cover, width: size, height: size)
+          : Center(
+        child: Text(initials,
+            style: _ts(size * 0.32, FontWeight.w600, _Zb.ink,
+                h: size * 0.4)),
       ),
     );
   }
 
-  Widget _sheetOption({
-    required AppColors c,
-    required IconData icon,
-    required String label,
-    required VoidCallback onTap,
-    Color? color,
-  }) {
-    final effectiveColor = color ?? c.textPrimary;
+  Widget _row(_Zb z,
+      {required String title,
+        String? subtitle,
+        VoidCallback? onTap,
+        Widget? trailing,
+        bool last = false}) {
     return InkWell(
       onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 24),
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 64),
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        decoration: BoxDecoration(
+          border: last ? null : Border(bottom: BorderSide(color: z.hairline)),
+        ),
         child: Row(
           children: [
-            Icon(icon, color: effectiveColor, size: 20),
-            const SizedBox(width: 14),
-            Text(
-              label,
-              style: TextStyle(
-                  fontSize: 14, fontWeight: FontWeight.w500, color: effectiveColor),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title,
+                      style: _ts(17, FontWeight.w500, z.textPrimary, h: 22)),
+                  if (subtitle != null)
+                    Text(subtitle,
+                        style: _ts(13, FontWeight.w400, z.textMuted, h: 18)),
+                ],
+              ),
             ),
+            if (trailing != null)
+              trailing
+            else if (onTap != null)
+              Icon(Icons.chevron_right_rounded, color: z.textMuted, size: 24),
           ],
         ),
       ),
     );
   }
 
-  // ── Build ────────────────────────────────────────────────────────────
+  Widget _group_(_Zb z, List<Widget> rows) => Container(
+    decoration: BoxDecoration(
+      color: z.surface,
+      borderRadius: BorderRadius.circular(12),
+      border: Border.all(color: z.hairline),
+    ),
+    clipBehavior: Clip.antiAlias,
+    child: Column(children: rows),
+  );
 
   @override
   Widget build(BuildContext context) {
     final auth = context.watch<AuthProvider>();
-    final theme = context.watch<ThemeProvider>();
-    final c = AppColors(isDark: theme.isDark);
+    final z = _Zb(context.watch<ThemeProvider>().isDark);
 
     if (!auth.hydrated) {
       return Scaffold(
-        backgroundColor: c.bg,
-        body: Center(child: CircularProgressIndicator(color: c.purple)),
+        backgroundColor: z.canvas,
+        body: Center(child: CircularProgressIndicator(color: z.textPrimary)),
       );
     }
 
@@ -696,11 +790,11 @@ class _ProfileScreenState extends State<ProfileScreen> {
         .map((n) => n[0])
         .join("")
         .toUpperCase();
-    final initialsShort = initials.length > 2 ? initials.substring(0, 2) : initials;
+    final initialsShort =
+    initials.length > 2 ? initials.substring(0, 2) : initials;
 
     final qrValue = jsonEncode({"userId": userId, "receiverName": userName});
-    final walletBalance = user?.wallet?.balance ?? 0;
-    final lockedBalance = user?.wallet?.lockedBalance ?? 0;
+    final offlineBalance = user?.wallet?.offlineBalance ?? 0;
 
     String memberSince = "—";
     final createdAt = user?.extra['created_at'];
@@ -716,59 +810,10 @@ class _ProfileScreenState extends State<ProfileScreen> {
     }
 
     return Scaffold(
-      backgroundColor: c.bg,
+      backgroundColor: z.canvas,
       body: Stack(
         children: [
-          // ── HERO BACKGROUND ─────────────────────────────────────────
-          Container(
-            height: 300,
-            decoration: BoxDecoration(
-              gradient: LinearGradient(
-                begin: Alignment.topCenter,
-                end: Alignment.bottomCenter,
-                colors: [
-                  c.purple.withOpacity(0.55),
-                  c.purple.withOpacity(0.18),
-                  c.bg,
-                ],
-              ),
-            ),
-            child: Stack(
-              clipBehavior: Clip.none,
-              children: [
-                Positioned(
-                  top: -40,
-                  right: -30,
-                  child: Container(
-                    width: 160,
-                    height: 160,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: Colors.white.withOpacity(0.05),
-                    ),
-                  ),
-                ),
-                Positioned(
-                  top: 60,
-                  left: -50,
-                  child: Container(
-                    width: 120,
-                    height: 120,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: Colors.white.withOpacity(0.04),
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          // ── HIDDEN SHARE CAPTURE TARGET ───────────────────────────────
-          // IMPORTANT: do not use Offstage here. Offstage widgets are not
-          // painted, so RenderRepaintBoundary.toImage() has nothing reliable
-          // to capture. This target stays mounted and painted just outside
-          // the visible viewport.
+          // Hidden share target: mounted + painted, parked off-screen.
           Positioned(
             left: -1000,
             top: 0,
@@ -784,66 +829,41 @@ class _ProfileScreenState extends State<ProfileScreen> {
                     child: Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
-                        Row(
-                          children: [
-                            Container(
-                              width: 40,
-                              height: 40,
-                              decoration: const BoxDecoration(
-                                color: Color(0xFF534AB7),
-                                shape: BoxShape.circle,
-                              ),
-                              clipBehavior: Clip.antiAlias,
-                              child: _profileImage != null
-                                  ? Image.file(
-                                      _profileImage!,
-                                      fit: BoxFit.cover,
-                                    )
-                                  : Center(
-                                      child: Text(
-                                        initialsShort,
-                                        style: const TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 14,
-                                          fontWeight: FontWeight.w600,
-                                        ),
-                                      ),
-                                    ),
+                        Row(children: [
+                          Container(
+                            width: 40,
+                            height: 40,
+                            decoration: const BoxDecoration(
+                                color: _Zb.ink, shape: BoxShape.circle),
+                            clipBehavior: Clip.antiAlias,
+                            child: _profileImage != null
+                                ? Image.file(_profileImage!, fit: BoxFit.cover)
+                                : Center(
+                              child: Text(initialsShort,
+                                  style: _ts(14, FontWeight.w600,
+                                      Colors.white)),
                             ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Text(
-                                userName,
-                                style: const TextStyle(
-                                  color: Color(0xFF1A1A1A),
-                                  fontSize: 16,
-                                  fontWeight: FontWeight.w600,
-                                ),
+                          ),
+                          const SizedBox(width: 12),
+                          Expanded(
+                            child: Text(userName,
                                 overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                          ],
-                        ),
+                                style: _ts(17, FontWeight.w600, _Zb.ink)),
+                          ),
+                        ]),
                         const SizedBox(height: 16),
                         QrImageView(
                           data: qrValue.isNotEmpty ? qrValue : "empty",
                           size: 220,
                           backgroundColor: Colors.white,
-                          eyeStyle: const QrEyeStyle(
-                            color: Color(0xFF1A1A1A),
-                          ),
-                          dataModuleStyle: const QrDataModuleStyle(
-                            color: Color(0xFF1A1A1A),
-                          ),
+                          eyeStyle: const QrEyeStyle(color: _Zb.ink),
+                          dataModuleStyle:
+                          const QrDataModuleStyle(color: _Zb.ink),
                         ),
                         const SizedBox(height: 12),
-                        const Text(
-                          "Scan to pay with ZeroBars app",
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: Color(0xFF6B6B6B),
-                          ),
-                        ),
+                        Text('Scan to pay me on ZeroBars',
+                            style: _ts(13, FontWeight.w400,
+                                const Color(0xFF646C73))),
                       ],
                     ),
                   ),
@@ -852,276 +872,261 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ),
           ),
 
-          // ── FOREGROUND CONTENT ───────────────────────────────────────
           SafeArea(
             child: Column(
               children: [
-                // Top bar
+                // Header
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+                  padding: const EdgeInsets.fromLTRB(8, 8, 20, 8),
                   child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
-                      GestureDetector(
-                        onTap: () => Navigator.pushReplacement(
+                      IconButton(
+                        tooltip: 'Back',
+                        icon: Icon(Icons.arrow_back_ios_new_rounded,
+                            size: 18, color: z.textPrimary),
+                        onPressed: () => Navigator.pushReplacement(
                           context,
                           MaterialPageRoute(builder: (_) => const HomeScreen()),
                         ),
-                        child: Container(
-                          width: 38,
-                          height: 38,
-                          decoration: BoxDecoration(
-                            color: Colors.white.withOpacity(0.10),
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: const Icon(Icons.arrow_back_rounded,
-                              color: Colors.white, size: 20),
-                        ),
+                      ),
+                      Expanded(
+                        child: Text('Profile',
+                            style: _ts(28, FontWeight.w600, z.textPrimary,
+                                h: 32, ls: -0.56)),
                       ),
                     ],
                   ),
                 ),
 
-                // Name + avatar row
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 22, 20, 0),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                Expanded(
+                  child: ListView(
+                    padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
                     children: [
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              userName,
-                              style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 26,
-                                  fontWeight: FontWeight.w700),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                            const SizedBox(height: 10),
-                            Text(
-                              "User ID",
-                              style: TextStyle(
-                                  color: Colors.white.withOpacity(0.6), fontSize: 12),
-                            ),
-                            const SizedBox(height: 4),
-                            GestureDetector(
-                              onTap: userId.isNotEmpty
-                                  ? () => _copyToClipboard(userId, "User ID")
-                                  : null,
-                              child: Row(
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      userId.isNotEmpty ? userId : "—",
-                                      style: const TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 15,
-                                          fontWeight: FontWeight.w600),
-                                      overflow: TextOverflow.ellipsis,
-                                    ),
-                                  ),
-                                  if (userId.isNotEmpty) ...[
-                                    const SizedBox(width: 6),
-                                    Icon(Icons.copy_rounded,
-                                        size: 14, color: Colors.white.withOpacity(0.6)),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      const SizedBox(width: 16),
-                      Stack(
-                        clipBehavior: Clip.none,
+                      // Identity
+                      Row(
                         children: [
-                          GestureDetector(
-                            onTap: _profileImage != null
-                                ? _openPhotoViewer
-                                : () => _showImageSourceSheet(c),
-                            child: Container(
-                              width: 76,
-                              height: 76,
-                              decoration: BoxDecoration(
-                                color: c.purple,
-                                shape: BoxShape.circle,
-                                border: Border.all(color: Colors.white, width: 2),
-                              ),
-                              clipBehavior: Clip.antiAlias,
-                              child: _profileImage != null
-                                  ? Image.file(_profileImage!,
-                                  fit: BoxFit.cover, width: 76, height: 76)
-                                  : Center(
-                                child: Text(
-                                  initialsShort,
-                                  style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 24,
-                                      fontWeight: FontWeight.w600),
+                          Stack(
+                            clipBehavior: Clip.none,
+                            children: [
+                              Semantics(
+                                button: true,
+                                label: 'Profile photo',
+                                child: GestureDetector(
+                                  onTap: _profileImage != null
+                                      ? _openPhotoViewer
+                                      : _showPhotoSheet,
+                                  child: _avatar(z, initialsShort),
                                 ),
                               ),
-                            ),
+                              Positioned(
+                                right: -4,
+                                bottom: -4,
+                                child: GestureDetector(
+                                  onTap: _showPhotoSheet,
+                                  child: Container(
+                                    width: 28,
+                                    height: 28,
+                                    decoration: BoxDecoration(
+                                      color: z.surface,
+                                      shape: BoxShape.circle,
+                                      border: Border.all(color: z.strong),
+                                    ),
+                                    child: Icon(Icons.edit_outlined,
+                                        size: 14, color: z.textPrimary),
+                                  ),
+                                ),
+                              ),
+                            ],
                           ),
-                          Positioned(
-                            bottom: -2,
-                            right: -2,
-                            child: GestureDetector(
-                              onTap: () => _showImageSourceSheet(c),
-                              child: Container(
-                                width: 26,
-                                height: 26,
-                                decoration: BoxDecoration(
-                                  color: c.purple,
-                                  shape: BoxShape.circle,
-                                  border: Border.all(color: c.bg, width: 2),
-                                ),
-                                child: const Icon(Icons.camera_alt_rounded,
-                                    color: Colors.white, size: 12),
-                              ),
+                          const SizedBox(width: 16),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(userName,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: _ts(20, FontWeight.w600,
+                                        z.textPrimary,
+                                        h: 26, ls: -0.2)),
+                                if (userEmail.isNotEmpty)
+                                  Text(userEmail,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: _ts(15, FontWeight.w400,
+                                          z.textSecondary,
+                                          h: 22)),
+                                Text('Member since $memberSince',
+                                    style: _ts(13, FontWeight.w400,
+                                        z.textMuted,
+                                        h: 18)),
+                              ],
                             ),
                           ),
                         ],
                       ),
-                    ],
-                  ),
-                ),
+                      const SizedBox(height: 24),
 
-                const SizedBox(height: 22),
-
-                // Scrollable content on solid background
-                Expanded(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.only(bottom: 32),
-                    child: Column(
-                      children: [
-                        // ── QUICK STAT PILLS ─────────────────────────
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          child: Row(
-                            children: [
-                              Expanded(
-                                child: _pillCard(
-                                  c: c,
-                                  color: c.purpleLight,
-                                  textColor: c.purpleDark,
-                                  icon: Icons.account_balance_wallet_rounded,
-                                  title: "₹${walletBalance.toStringAsFixed(0)}",
-                                  subtitle: "Wallet balance",
-                                ),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: _pillCard(
-                                  c: c,
-                                  color: c.surface,
-                                  textColor: c.textPrimary,
-                                  icon: Icons.lock_clock_rounded,
-                                  title: "₹${lockedBalance.toStringAsFixed(0)}",
-                                  subtitle: "Locked balance",
-                                  bordered: true,
-                                ),
-                              ),
-                            ],
-                          ),
+                      // Wallet ID
+                      Container(
+                        padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
+                        decoration: BoxDecoration(
+                          color: z.surface,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: z.hairline),
                         ),
-
-                        const SizedBox(height: 20),
-
-                        // ── ACTION LIST ───────────────────────────────
-                        Container(
-                          margin: const EdgeInsets.symmetric(horizontal: 16),
-                          decoration: BoxDecoration(
-                            color: c.surface,
-                            borderRadius: BorderRadius.circular(20),
-                            border: Border.all(color: c.border, width: 1),
-                          ),
-                          child: Column(
-                            children: [
-                              _listRow(
-                                c: c,
-                                icon: Icons.qr_code_2_rounded,
-                                title: "Your QR code",
-                                subtitle: "Use to receive money from any UPI app",
-                                onTap: () => _openQrScreen(c, qrValue, userName, userId),
-                              ),
-                              _infoDivider(c),
-                              _listRow(
-                                c: c,
-                                icon: Icons.badge_outlined,
-                                title: "Account details",
-                                subtitle: "Name, email, member since",
-                                onTap: () => _showAccountInfoSheet(
-                                    c, userName, userEmail, userId, memberSince),
-                              ),
-                              _infoDivider(c),
-                              _listRow(
-                                c: c,
-                                icon: Icons.ios_share_rounded,
-                                title: "Share QR code",
-                                subtitle: "Send your code to someone",
-                                onTap: _handleShare,
-                              ),
-                              _infoDivider(c),
-                              _listRow(
-                                c: c,
-                                icon: Icons.savings_outlined,
-                                title: "Offline wallet",
-                                subtitle: "Recharge to spend money without internet",
-                                onTap: () => _showOfflineWalletSheet(c),
-                              ),
-                            ],
-                          ),
-                        ),
-
-                        const SizedBox(height: 20),
-
-                        // ── LOGOUT ─────────────────────────────────────
-                        Container(
-                          margin: const EdgeInsets.symmetric(horizontal: 16),
-                          decoration: BoxDecoration(
-                            color: c.dangerBg,
-                            borderRadius: BorderRadius.circular(16),
-                          ),
-                          child: Material(
-                            color: Colors.transparent,
-                            borderRadius: BorderRadius.circular(16),
-                            child: InkWell(
-                              borderRadius: BorderRadius.circular(16),
-                              onTap: _handleLogout,
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(vertical: 16),
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.center,
-                                  children: [
-                                    Icon(Icons.logout_rounded,
-                                        size: 18, color: c.dangerText),
-                                    const SizedBox(width: 8),
-                                    Text(
-                                      "Log out",
-                                      style: TextStyle(
-                                          color: c.dangerText,
-                                          fontWeight: FontWeight.w600,
-                                          fontSize: 14),
-                                    ),
-                                  ],
-                                ),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text('Wallet ID',
+                                      style: _ts(13, FontWeight.w500,
+                                          z.textMuted,
+                                          h: 16)),
+                                  const SizedBox(height: 2),
+                                  Text(userId.isNotEmpty ? userId : '—',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: _ts(15, FontWeight.w400,
+                                          z.textPrimary,
+                                          h: 20, mono: true)),
+                                ],
                               ),
                             ),
+                            IconButton(
+                              tooltip: 'Copy wallet ID',
+                              constraints: const BoxConstraints(
+                                  minWidth: 48, minHeight: 48),
+                              icon: Icon(Icons.copy_rounded,
+                                  size: 20, color: z.textPrimary),
+                              onPressed: userId.isNotEmpty
+                                  ? () => _copyToClipboard(userId, 'Wallet ID')
+                                  : null,
+                            ),
+                            TextButton(
+                              onPressed: userId.isNotEmpty
+                                  ? () => _openQrScreen(
+                                  qrValue, userName, userId, initialsShort)
+                                  : null,
+                              style: TextButton.styleFrom(
+                                  minimumSize: const Size(48, 48),
+                                  foregroundColor: z.textPrimary),
+                              child: Text('My QR',
+                                  style: _ts(15, FontWeight.w600,
+                                      z.textPrimary,
+                                      h: 20)
+                                      .copyWith(
+                                      decoration:
+                                      TextDecoration.underline)),
+                            ),
+                          ],
+                        ),
+                      ),
+
+                      const SizedBox(height: 32),
+                      _sectionLabel(z, 'WALLET'),
+                      const SizedBox(height: 12),
+                      _group_(z, [
+                        _row(
+                          z,
+                          title: 'Offline wallet',
+                          subtitle: 'Recharge to spend without internet',
+                          onTap: _showOfflineWalletSheet,
+                          trailing: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(_money(offlineBalance),
+                                  style: _ts(15, FontWeight.w500,
+                                      z.textSecondary,
+                                      h: 20)),
+                              Icon(Icons.chevron_right_rounded,
+                                  color: z.textMuted, size: 24),
+                            ],
+                          ),
+                          last: true,
+                        ),
+                      ]),
+
+                      const SizedBox(height: 32),
+                      _sectionLabel(z, 'SECURITY'),
+                      // APPEARANCE
+                      const SizedBox(height: 32),
+                      _sectionLabel(z, 'APPEARANCE'),
+                      const SizedBox(height: 12),
+
+                      _group_(z, [
+                        _row(
+                          z,
+                          title: 'Dark mode',
+                          subtitle: z.dark
+                              ? 'Dark appearance is enabled'
+                              : 'Light appearance is enabled',
+                          last: true,
+                          trailing: Switch(
+                            value: z.dark,
+                            onChanged: (_) {
+                              context.read<ThemeProvider>().toggle();
+                            },
+                            activeColor: z.canvas,
+                            activeTrackColor: z.actionPrimary,
+                            inactiveThumbColor: z.textMuted,
+                            inactiveTrackColor: z.sunken,
+                            trackOutlineColor: WidgetStatePropertyAll(z.strong),
                           ),
                         ),
-
-                        const SizedBox(height: 20),
-                        Text(
-                          "© 2025 Built by moinworksonlocalhost",
-                          style: TextStyle(fontSize: 11, color: c.textSecondary),
+                      ]),
+                      const SizedBox(height: 12),
+                      _group_(z, [
+                        _row(
+                          z,
+                          title: 'Biometric lock',
+                          subtitle: _bioSupported
+                              ? 'Use fingerprint or face to unlock'
+                              : 'Not available on this device',
+                          last: true,
+                          trailing: _bioBusy
+                              ? SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(
+                                  strokeWidth: 2, color: z.textPrimary))
+                              : Switch(
+                            value: _biometricEnabled,
+                            onChanged:
+                            _bioSupported ? _toggleBiometric : null,
+                            activeColor: z.canvas,
+                            activeTrackColor: z.actionPrimary,
+                            inactiveThumbColor: z.textMuted,
+                            inactiveTrackColor: z.sunken,
+                            trackOutlineColor:
+                            WidgetStatePropertyAll(z.strong),
+                          ),
                         ),
-                        const SizedBox(height: 12),
-                      ],
-                    ),
+                      ]),
+
+                      const SizedBox(height: 32),
+                      _sectionLabel(z, 'ACCOUNT'),
+                      const SizedBox(height: 12),
+                      _group_(z, [
+                        _row(
+                          z,
+                          title: 'Account details',
+                          subtitle: 'Name, email, wallet ID',
+                          onTap: () => _showAccountInfoSheet(
+                              userName, userEmail, userId, memberSince),
+                          last: true,
+                        ),
+                      ]),
+
+                      const SizedBox(height: 32),
+                      _Btn(
+                          z: z,
+                          label: 'Sign out',
+                          kind: _Kind.destructive,
+                          onPressed: _handleLogout),
+                    ],
                   ),
                 ),
               ],
@@ -1131,116 +1136,168 @@ class _ProfileScreenState extends State<ProfileScreen> {
       ),
     );
   }
+}
 
-  Widget _pillCard({
-    required AppColors c,
-    required Color color,
-    required Color textColor,
-    required IconData icon,
-    required String title,
-    required String subtitle,
-    bool bordered = false,
-  }) {
-    return Container(
-      padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
-      decoration: BoxDecoration(
-        color: color,
-        borderRadius: BorderRadius.circular(18),
-        border: bordered ? Border.all(color: c.border, width: 1) : null,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(icon, color: textColor, size: 20),
-          const SizedBox(height: 10),
-          Text(
-            title,
-            style: TextStyle(color: textColor, fontSize: 17, fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 2),
-          Text(
-            subtitle,
-            style: TextStyle(color: textColor.withOpacity(0.7), fontSize: 11),
-          ),
-        ],
-      ),
-    );
+// ── Offline wallet recharge sheet (owns its controller) ─────────────────────
+
+class _RechargeSheet extends StatefulWidget {
+  const _RechargeSheet({
+    required this.z,
+    required this.wallet,
+    required this.onWalletUpdated,
+  });
+  final _Zb z;
+  final Wallet wallet;
+  final void Function(Wallet) onWalletUpdated;
+
+  @override
+  State<_RechargeSheet> createState() => _RechargeSheetState();
+}
+
+class _RechargeSheetState extends State<_RechargeSheet> {
+  final TextEditingController _controller = TextEditingController();
+  bool _isSubmitting = false;
+  String? _error;
+
+  num get _available => (widget.wallet.balance - widget.wallet.lockedBalance)
+      .clamp(0, widget.wallet.balance);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
   }
 
-  Widget _listRow({
-    required AppColors c,
-    required IconData icon,
-    required String title,
-    required String subtitle,
-    required VoidCallback onTap,
-  }) {
-    return InkWell(
-      onTap: onTap,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
-        child: Row(
+  Future<void> _submit() async {
+    final amount = num.tryParse(_controller.text.trim());
+    if (amount == null || amount <= 0) {
+      setState(() => _error = 'Enter an amount like 100.');
+      return;
+    }
+    if (amount > _available) {
+      setState(() => _error =
+      'You only have ${_money(_available)} in your main balance. Enter a smaller amount.');
+      return;
+    }
+    setState(() {
+      _isSubmitting = true;
+      _error = null;
+    });
+
+    // Real server call: main balance debited, offline balance credited
+    // atomically, while online.
+    final result = await OfflineWalletService.recharge(amount);
+    if (!mounted) return;
+
+    if (result["success"] == true) {
+      widget.onWalletUpdated(result["wallet"] as Wallet);
+      Navigator.pop(context, amount);
+    } else {
+      setState(() {
+        _isSubmitting = false;
+        _error =
+        '${result["message"]?.toString() ?? 'The recharge didn’t go through.'} Check your balance, then try again.';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final z = widget.z;
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+          20, 0, 20, MediaQuery.of(context).viewInsets.bottom + 20),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Container(
-              width: 40,
-              height: 40,
-              decoration: BoxDecoration(
-                color: c.purpleLight,
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Icon(icon, color: c.purpleDark, size: 20),
+            _grabber(z),
+            const SizedBox(height: 8),
+            Text('Offline wallet',
+                style: _ts(20, FontWeight.w600, z.textPrimary,
+                    h: 26, ls: -0.2)),
+            const SizedBox(height: 8),
+            Text(
+              'Move money from your main balance to spend without internet. It’s taken from your balance right now, so it’s safe even if this phone is lost before you sync.',
+              style: _ts(15, FontWeight.w400, z.textSecondary, h: 22),
             ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
+            const SizedBox(height: 16),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              decoration: BoxDecoration(
+                  color: z.sunken, borderRadius: BorderRadius.circular(12)),
+              child: Column(children: [
+                _ledgerRow(z, 'Offline wallet',
+                    _money(widget.wallet.offlineBalance)),
+                _ledgerRow(z, 'Main balance', _money(_available), last: true),
+              ]),
+            ),
+            const SizedBox(height: 16),
+            Text('Amount to recharge',
+                style: _ts(13, FontWeight.w500, z.textSecondary, h: 16)),
+            const SizedBox(height: 6),
+            TextField(
+              controller: _controller,
+              keyboardType:
+              const TextInputType.numberWithOptions(decimal: false),
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              style: _ts(17, FontWeight.w400, z.textPrimary, h: 24),
+              cursorColor: z.textPrimary,
+              onChanged: (_) {
+                if (_error != null) setState(() => _error = null);
+              },
+              decoration: InputDecoration(
+                prefixText: '₹ ',
+                prefixStyle: _ts(17, FontWeight.w400, z.textMuted, h: 24),
+                filled: true,
+                fillColor: z.surface,
+                contentPadding:
+                const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+                enabledBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  borderSide:
+                  BorderSide(color: _error != null ? z.failed : z.strong),
+                ),
+                focusedBorder: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                  borderSide: BorderSide(
+                      color: _error != null ? z.failed : z.textPrimary,
+                      width: 1.5),
+                ),
+              ),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(
-                    title,
-                    style: TextStyle(
-                        fontSize: 14, fontWeight: FontWeight.w600, color: c.textPrimary),
-                  ),
-                  const SizedBox(height: 2),
-                  Text(
-                    subtitle,
-                    style: TextStyle(fontSize: 12, color: c.textSecondary),
+                  Icon(Icons.close_rounded, size: 16, color: z.failed),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(_error!,
+                        style: _ts(13, FontWeight.w400, z.failed, h: 18)),
                   ),
                 ],
               ),
+            ],
+            const SizedBox(height: 20),
+            // The one money button in this sheet: it moves money.
+            _Btn(
+              z: z,
+              label: _isSubmitting ? 'Recharging' : 'Recharge',
+              kind: _Kind.money,
+              loading: _isSubmitting,
+              onPressed: _isSubmitting ? null : _submit,
             ),
-            Icon(Icons.chevron_right_rounded, color: c.textSecondary, size: 20),
           ],
         ),
       ),
     );
   }
-
-  Widget _infoRow(AppColors c, String label, String value) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 18),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Text(label, style: TextStyle(fontSize: 13, color: c.textSecondary)),
-          Flexible(
-            child: Text(
-              value,
-              textAlign: TextAlign.right,
-              style: TextStyle(
-                  fontSize: 14, fontWeight: FontWeight.w600, color: c.textPrimary),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _infoDivider(AppColors c) {
-    return Container(
-        height: 1, color: c.border, margin: const EdgeInsets.symmetric(horizontal: 18));
-  }
 }
 
-// ── Full-screen photo viewer ─────────────────────────────────────────────
+// ── Full-screen photo viewer (photo content stays on black) ──────────────────
 
 class _PhotoViewerScreen extends StatelessWidget {
   final File image;
@@ -1260,29 +1317,14 @@ class _PhotoViewerScreen extends StatelessWidget {
             ),
           ),
           Positioned(
-            top: MediaQuery.of(context).padding.top + 12,
-            left: 16,
-            child: GestureDetector(
-              onTap: () => Navigator.pop(context),
-              child: Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: Colors.white.withOpacity(0.15),
-                  shape: BoxShape.circle,
-                ),
-                child: const Icon(Icons.close_rounded, color: Colors.white, size: 20),
-              ),
-            ),
-          ),
-          Positioned(
-            bottom: MediaQuery.of(context).padding.bottom + 24,
-            left: 0,
-            right: 0,
-            child: const Text(
-              "Your photo",
-              textAlign: TextAlign.center,
-              style: TextStyle(color: Colors.white54, fontSize: 12),
+            top: MediaQuery.of(context).padding.top + 4,
+            left: 4,
+            child: IconButton(
+              tooltip: 'Close',
+              iconSize: 24,
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              icon: const Icon(Icons.close_rounded, color: Colors.white),
+              onPressed: () => Navigator.pop(context),
             ),
           ),
         ],
@@ -1291,11 +1333,12 @@ class _PhotoViewerScreen extends StatelessWidget {
   }
 }
 
-// ── Full-screen QR code view ─────────────────────────────────────────────
+// ─────────────────────────────────────────────────────────────────────────────
+// Receive money (QR)
+// ─────────────────────────────────────────────────────────────────────────────
 
 class _QrCodeScreen extends StatelessWidget {
   final ScreenshotController screenshotController;
-  final File? profileImage;
   final String userName;
   final String userId;
   final String qrValue;
@@ -1303,7 +1346,6 @@ class _QrCodeScreen extends StatelessWidget {
 
   const _QrCodeScreen({
     required this.screenshotController,
-    required this.profileImage,
     required this.userName,
     required this.userId,
     required this.qrValue,
@@ -1314,333 +1356,152 @@ class _QrCodeScreen extends StatelessWidget {
     try {
       final imageBytes = await screenshotController.capture();
       if (imageBytes == null) {
-        if (context.mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(content: Text("Couldn't capture QR code")),
-          );
-        }
+        if (context.mounted) _toast(context, 'Couldn’t capture the QR code.');
         return;
       }
 
-      // getApplicationDocumentsDirectory() is the app's PRIVATE sandbox —
-      // it never shows up in Photos/Gallery/Files, which is why the old
-      // code showed "QR code saved" but the file was never visible to the
-      // user. We need to write into the device's public media store.
+      // Must go to the public media store, not the app sandbox.
       final hasAccess = await Gal.hasAccess();
       if (!hasAccess) {
         final granted = await Gal.requestAccess();
         if (!granted) {
           if (context.mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(
-                content: Text(
-                  "Storage/Photos permission is needed to save the QR code",
-                ),
-              ),
-            );
+            _toast(context, 'Allow Photos access to save your QR code.');
           }
           return;
         }
       }
 
-      // Write to a temp file first (Gal.putImage needs a file path), then
-      // hand it off to the gallery.
       final tempDir = await getTemporaryDirectory();
       final tempFile = File(
-        '${tempDir.path}/zerobars_qr_${DateTime.now().millisecondsSinceEpoch}.png',
-      );
+          '${tempDir.path}/zerobars_qr_${DateTime.now().millisecondsSinceEpoch}.png');
       await tempFile.writeAsBytes(imageBytes);
-
       await Gal.putImage(tempFile.path, album: "ZeroBars");
 
-      if (!context.mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text("QR code saved to gallery"),
-          duration: Duration(seconds: 2),
-        ),
-      );
+      if (context.mounted) _toast(context, 'QR code saved to Photos');
     } on GalException catch (e) {
       debugPrint("Gal save error: ${e.type} ${e.platformException}");
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Couldn't save QR code to gallery")),
-        );
-      }
+      if (context.mounted) _toast(context, 'Couldn’t save to Photos. Try again.');
     } catch (e) {
       debugPrint("Download error: $e");
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text("Couldn't save QR code")),
-        );
-      }
+      if (context.mounted) _toast(context, 'Couldn’t save the QR code. Try again.');
     }
   }
 
   void _copyId(BuildContext context) {
     Clipboard.setData(ClipboardData(text: userId));
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text("User ID copied"), duration: Duration(seconds: 1)),
-    );
+    _toast(context, 'Wallet ID copied');
   }
 
   @override
   Widget build(BuildContext context) {
-    final theme = context.watch<ThemeProvider>();
-    final c = AppColors(isDark: theme.isDark);
-    const qrFg = Color(0xFF1A1A1A);
-
-    final initials = userName
-        .split(" ")
-        .where((n) => n.isNotEmpty)
-        .map((n) => n[0])
-        .join("")
-        .toUpperCase();
-    final initialsShort = initials.length > 2 ? initials.substring(0, 2) : initials;
+    final z = _Zb(context.watch<ThemeProvider>().isDark);
 
     return Scaffold(
-      backgroundColor: c.bg,
+      backgroundColor: z.canvas,
       body: SafeArea(
         child: Column(
           children: [
-            // Top bar
             Padding(
-              padding: const EdgeInsets.fromLTRB(8, 4, 8, 0),
+              padding: const EdgeInsets.fromLTRB(8, 8, 20, 8),
               child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   IconButton(
+                    tooltip: 'Back',
+                    icon: Icon(Icons.arrow_back_ios_new_rounded,
+                        size: 18, color: z.textPrimary),
                     onPressed: () => Navigator.pop(context),
-                    icon: Icon(Icons.arrow_back_rounded, color: c.textPrimary),
                   ),
-                  Row(
-                    children: [
-                      IconButton(
-                        onPressed: () => _handleDownload(context),
-                        icon: Icon(Icons.download_rounded, color: c.textPrimary),
-                      ),
-                      IconButton(
-                        onPressed: onShare,
-                        icon: Icon(Icons.more_vert_rounded, color: c.textPrimary),
-                      ),
-                    ],
+                  Expanded(
+                    child: Text('Receive money',
+                        style: _ts(20, FontWeight.w600, z.textPrimary,
+                            h: 26, ls: -0.2)),
                   ),
                 ],
               ),
             ),
-
             Expanded(
               child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(20, 8, 20, 24),
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
                 child: Column(
                   children: [
-                    // ── QR CARD ─────────────────────────────────────
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.fromLTRB(24, 28, 24, 24),
-                      decoration: BoxDecoration(
-                        color: c.surface,
-                        borderRadius: BorderRadius.circular(24),
-                        border: Border.all(color: c.border, width: 1),
-                      ),
-                      child: Column(
-                        children: [
-                          Row(
-                            children: [
-                              Container(
-                                width: 44,
-                                height: 44,
-                                decoration: BoxDecoration(
-                                  color: c.purple,
-                                  shape: BoxShape.circle,
-                                ),
-                                clipBehavior: Clip.antiAlias,
-                                child: profileImage != null
-                                    ? Image.file(profileImage!, fit: BoxFit.cover)
-                                    : Center(
-                                  child: Text(
-                                    initialsShort,
-                                    style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 15,
-                                        fontWeight: FontWeight.w600),
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(width: 14),
-                              Expanded(
-                                child: Text(
-                                  userName,
-                                  style: TextStyle(
-                                      color: c.textPrimary,
-                                      fontSize: 20,
-                                      fontWeight: FontWeight.w600),
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(height: 24),
-                          Screenshot(
-                            controller: screenshotController,
-                            child: Container(
-                              padding: const EdgeInsets.all(16),
-                              color: Colors.white,
-                              child: Stack(
-                                alignment: Alignment.center,
-                                children: [
-                                  QrImageView(
-                                    data: qrValue.isNotEmpty ? qrValue : "empty",
-                                    size: 220,
-                                    backgroundColor: Colors.white,
-                                    eyeStyle: const QrEyeStyle(color: qrFg),
-                                    dataModuleStyle: const QrDataModuleStyle(color: qrFg),
-                                  ),
-                                  Container(
-                                    width: 36,
-                                    height: 36,
-                                    decoration: BoxDecoration(
-                                      color: Colors.white,
-                                      shape: BoxShape.rectangle,
-                                      border: Border.all(color: c.border, width: 1),
-                                    ),
-                                    child: Center(
-                                      child: ClipRect(
-                                        child: Container(
-                                          width: 30,
-                                          height: 30,
-                                          color: c.purple,
-                                          child: Image.asset(
-                                            'assets/icon/app_icon_NP.png',
-                                            fit: BoxFit.fitWidth,
-                                            errorBuilder: (_, __, ___) => const Icon(
-                                              Icons.bolt_outlined,
-                                              color: Colors.white,
-                                              size: 10,
-                                            ),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 20),
-                          Text(
-                            "Scan to pay with ZeroBars app",
-                            style: TextStyle(fontSize: 13, color: c.textSecondary),
-                          ),
-                          const SizedBox(height: 20),
-                          Container(height: 1, color: c.border),
-                          const SizedBox(height: 16),
-                          GestureDetector(
-                            onTap: userId.isNotEmpty ? () => _copyId(context) : null,
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    "User ID: $userId",
-                                    style: TextStyle(
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w600,
-                                        color: c.textPrimary),
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                                if (userId.isNotEmpty) ...[
-                                  const SizedBox(width: 8),
-                                  Icon(Icons.copy_rounded, size: 15, color: c.textSecondary),
-                                ],
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-
-                    const SizedBox(height: 28),
-
-                    // ── SHARE BUTTON ───────────────────────────────────
-                    SizedBox(
-                      width: double.infinity,
-                      child: DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: c.purpleLight,
-                          borderRadius: BorderRadius.circular(28),
-                        ),
-                        child: Material(
-                          color: Colors.transparent,
-                          borderRadius: BorderRadius.circular(28),
-                          child: InkWell(
-                            borderRadius: BorderRadius.circular(28),
-                            onTap: onShare,
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 16),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Icon(Icons.ios_share_rounded,
-                                      color: c.purpleDark, size: 18),
-                                  const SizedBox(width: 8),
-                                  Text(
-                                    "Share QR code",
-                                    style: TextStyle(
-                                        color: c.purpleDark,
-                                        fontWeight: FontWeight.w700,
-                                        fontSize: 15),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-
-                    const SizedBox(height: 12),
-
-                    // ── SCANNER BUTTON (hook up to your scan screen) ───
-                    SizedBox(
-                      width: double.infinity,
-                      child: OutlinedButton(
-                        onPressed: () {
-                          Navigator.of(context).push(
-                            MaterialPageRoute(builder: (_) => const ScannerScreen()),
-                          );
-                        },
-                        style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(vertical: 16),
-                          side: BorderSide(color: c.border),
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(28),
-                          ),
-                        ),
+                    Text(userName,
+                        textAlign: TextAlign.center,
+                        style: _ts(20, FontWeight.w600, z.textPrimary,
+                            h: 26, ls: -0.2)),
+                    const SizedBox(height: 4),
+                    InkWell(
+                      onTap: userId.isNotEmpty ? () => _copyId(context) : null,
+                      borderRadius: BorderRadius.circular(8),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 8),
                         child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
+                          mainAxisSize: MainAxisSize.min,
                           children: [
-                            Icon(Icons.qr_code_scanner_rounded,
-                                color: c.textPrimary, size: 18),
-                            const SizedBox(width: 8),
-                            Text(
-                              "Open scanner",
-                              style: TextStyle(
-                                  color: c.textPrimary,
-                                  fontWeight: FontWeight.w600,
-                                  fontSize: 15),
+                            Flexible(
+                              child: Text(userId,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: _ts(15, FontWeight.w400,
+                                      z.textSecondary,
+                                      h: 20, mono: true)),
                             ),
+                            if (userId.isNotEmpty) ...[
+                              const SizedBox(width: 8),
+                              Icon(Icons.copy_rounded,
+                                  size: 16, color: z.textPrimary),
+                            ],
                           ],
                         ),
                       ),
                     ),
-
-                    const SizedBox(height: 28),
-                    Text(
-                      "Powered by ZeroBars",
-                      style: TextStyle(fontSize: 11, color: c.textSecondary),
+                    const SizedBox(height: 16),
+                    // Real data only: no logo overlay on the code.
+                    Screenshot(
+                      controller: screenshotController,
+                      child: Container(
+                        padding: const EdgeInsets.all(20),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: z.hairline),
+                        ),
+                        child: QrImageView(
+                          data: qrValue.isNotEmpty ? qrValue : "empty",
+                          size: 240,
+                          backgroundColor: Colors.white,
+                          eyeStyle: const QrEyeStyle(color: _Zb.ink),
+                          dataModuleStyle:
+                          const QrDataModuleStyle(color: _Zb.ink),
+                        ),
+                      ),
                     ),
+                    const SizedBox(height: 16),
+                    Text(
+                      'Ask the sender to scan this in ZeroBars. Works offline too.',
+                      textAlign: TextAlign.center,
+                      style:
+                      _ts(15, FontWeight.w400, z.textMuted, h: 22),
+                    ),
+                    const SizedBox(height: 32),
+                    _Btn(
+                        z: z,
+                        label: 'Share QR',
+                        kind: _Kind.secondary,
+                        onPressed: onShare),
+                    const SizedBox(height: 8),
+                    _Btn(
+                        z: z,
+                        label: 'Copy wallet ID',
+                        kind: _Kind.primary,
+                        onPressed:
+                        userId.isNotEmpty ? () => _copyId(context) : null),
+                    const SizedBox(height: 8),
+                    _Btn(
+                        z: z,
+                        label: 'Save to Photos',
+                        kind: _Kind.tertiary,
+                        onPressed: () => _handleDownload(context)),
                   ],
                 ),
               ),

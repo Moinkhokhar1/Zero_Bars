@@ -1,12 +1,9 @@
 import 'package:flutter/material.dart';
-import 'package:provider/provider.dart';
-import '../providers/theme_provider.dart';
-import '../app_colors.dart';
 import '../services/app_lock_service.dart';
-import '../widgets/app_feedback.dart';
+import '../theme/zb_tokens.dart';
 
 /// Shown after PIN is set. Asks the user if they want to enable biometrics.
-/// Calls [onDone] either way — biometric choice is optional.
+/// Calls [onDone] either way: the biometric choice is optional.
 class BiometricPromptScreen extends StatefulWidget {
   final VoidCallback onDone;
   const BiometricPromptScreen({super.key, required this.onDone});
@@ -16,8 +13,10 @@ class BiometricPromptScreen extends StatefulWidget {
 }
 
 class _BiometricPromptScreenState extends State<BiometricPromptScreen> {
+  /// null = still checking the device, so we never flash the wrong copy.
+  bool? _canUseBio;
   bool _loading = false;
-  bool _canUseBio = false;
+  bool _failed = false;
 
   @override
   void initState() {
@@ -26,100 +25,121 @@ class _BiometricPromptScreenState extends State<BiometricPromptScreen> {
   }
 
   Future<void> _checkBio() async {
-    final ok = await AppLockService.instance.canUseBiometrics();
+    bool ok;
+    try {
+      ok = await AppLockService.instance.canUseBiometrics();
+    } catch (_) {
+      ok = false;
+    }
     if (mounted) setState(() => _canUseBio = ok);
   }
 
   Future<void> _enableBio() async {
-    setState(() => _loading = true);
-    // Trigger a biometric prompt so the user confirms it works
-    final ok = await AppLockService.instance.authenticateWithBiometrics();
+    if (_loading) return; // duplicate-submit guard
+    setState(() {
+      _loading = true;
+      _failed = false;
+    });
+
+    var ok = false;
+    try {
+      // Prompt once so the user confirms it works before we turn it on.
+      ok = await AppLockService.instance.authenticateWithBiometrics();
+      if (ok) await AppLockService.instance.setBiometricEnabled(true);
+    } catch (_) {
+      ok = false;
+    }
+
     if (!mounted) return;
     if (ok) {
-      await AppLockService.instance.setBiometricEnabled(true);
       widget.onDone();
     } else {
-      setState(() => _loading = false);
-      AppSnack.show(
-        context,
-        'Biometric auth failed — try again or skip',
-        type: AppSnackType.error,
-      );
+      setState(() {
+        _loading = false;
+        _failed = true;
+      });
     }
   }
 
   Future<void> _skip() async {
-    await AppLockService.instance.setBiometricEnabled(false);
-    widget.onDone();
+    if (_loading) return;
+    try {
+      await AppLockService.instance.setBiometricEnabled(false);
+    } catch (_) {/* PIN still protects the app; carry on */}
+    if (mounted) widget.onDone();
   }
 
   @override
   Widget build(BuildContext context) {
-    final theme = context.watch<ThemeProvider>();
-    final c = AppColors(isDark: theme.isDark);
+    final c = ZbColors.of(context);
+    final can = _canUseBio;
 
     return Scaffold(
-      backgroundColor: c.bg,
+      backgroundColor: c.canvas,
       body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 32),
-          child: Column(
-            children: [
-              const Spacer(flex: 2),
-
-              // ── Icon ──────────────────────────────────────────────
-              Container(
-                width: 88,
-                height: 88,
-                decoration: BoxDecoration(
-                  color: c.purpleLight,
-                  shape: BoxShape.circle,
+        child: LayoutBuilder(
+          builder: (context, box) => SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: ZbSpace.gutter),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: box.maxHeight),
+              child: IntrinsicHeight(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const SizedBox(height: ZbSpace.s48),
+                    if (can != null) ...[
+                      Semantics(
+                        header: true,
+                        child: Text(
+                          can
+                              ? 'Unlock with biometrics'
+                              : 'Biometrics aren’t available',
+                          style: ZbType.titleL(c.textPrimary),
+                        ),
+                      ),
+                      const SizedBox(height: ZbSpace.s12),
+                      Text(
+                        can
+                            ? 'Use Face ID or your fingerprint to open ZeroBars '
+                            'instead of typing your PIN each time. '
+                            'Your PIN still works as a backup.'
+                            : 'This device doesn’t support Face ID or fingerprint, '
+                            'or none is set up in your phone’s settings. '
+                            'You’ll unlock ZeroBars with your PIN.',
+                        style: ZbType.bodyL(c.textSecondary),
+                      ),
+                    ],
+                    const Spacer(),
+                    if (can != null) ...[
+                      if (_failed) ...[
+                        const _FailNotice(),
+                        const SizedBox(height: ZbSpace.s12),
+                      ],
+                      if (can) ...[
+                        _PrimaryButton(
+                          label: 'Turn on biometrics',
+                          loadingLabel: 'Checking',
+                          loading: _loading,
+                          onPressed: _enableBio,
+                        ),
+                        const SizedBox(height: ZbSpace.s8),
+                        _TertiaryButton(
+                          label: 'Skip for now',
+                          onPressed: _loading ? null : _skip,
+                        ),
+                      ] else
+                        _PrimaryButton(
+                          label: 'Continue with PIN',
+                          loadingLabel: 'Continuing',
+                          loading: false,
+                          onPressed: _skip,
+                        ),
+                    ],
+                    const SizedBox(height: ZbSpace.s16),
+                  ],
                 ),
-                child: Icon(Icons.fingerprint, size: 44, color: c.purple),
               ),
-
-              const SizedBox(height: 28),
-
-              Text(
-                'Enable Biometrics?',
-                style: TextStyle(
-                    fontSize: 22,
-                    fontWeight: FontWeight.w700,
-                    color: c.textPrimary),
-              ),
-
-              const SizedBox(height: 12),
-
-              Text(
-                _canUseBio
-                    ? 'Use Face ID or fingerprint to unlock the app instantly instead of typing your PIN every time.'
-                    : 'Your device doesn\'t support biometric authentication, or none are enrolled in settings.',
-                textAlign: TextAlign.center,
-                style: TextStyle(fontSize: 14, color: c.textSecondary, height: 1.5),
-              ),
-
-              const Spacer(flex: 2),
-
-              // ── Buttons ───────────────────────────────────────────
-              if (_canUseBio) ...[
-                _PrimaryButton(
-                  label: _loading ? 'Enabling…' : 'Enable Biometrics',
-                  icon: _loading ? null : Icons.fingerprint,
-                  loading: _loading,
-                  onTap: _loading ? null : _enableBio,
-                  c: c,
-                ),
-                const SizedBox(height: 14),
-              ],
-
-              _SecondaryButton(
-                label: _canUseBio ? 'Skip for now' : 'Continue with PIN',
-                onTap: _loading ? null : _skip,
-                c: c,
-              ),
-
-              const SizedBox(height: 32),
-            ],
+            ),
           ),
         ),
       ),
@@ -127,54 +147,44 @@ class _BiometricPromptScreenState extends State<BiometricPromptScreen> {
   }
 }
 
-// ── Reusable button widgets ───────────────────────────────────────────────────
+// ── Error: what happened / is anything affected / what to do ───────────────
 
-class _PrimaryButton extends StatelessWidget {
-  final String label;
-  final IconData? icon;
-  final bool loading;
-  final VoidCallback? onTap;
-  final AppColors c;
-
-  const _PrimaryButton({
-    required this.label,
-    required this.c,
-    this.icon,
-    this.loading = false,
-    this.onTap,
-  });
+class _FailNotice extends StatelessWidget {
+  const _FailNotice();
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 150),
-        width: double.infinity,
-        padding: const EdgeInsets.symmetric(vertical: 16),
+    final c = ZbColors.of(context);
+    return Semantics(
+      liveRegion: true,
+      child: Container(
+        padding: const EdgeInsets.all(ZbSpace.s16),
         decoration: BoxDecoration(
-          color: onTap != null ? c.purple : c.border,
-          borderRadius: BorderRadius.circular(14),
+          color: c.tint(c.failed),
+          borderRadius: BorderRadius.circular(ZbRadius.md),
         ),
         child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (loading)
-              SizedBox(
-                width: 16,
-                height: 16,
-                child:
-                CircularProgressIndicator(strokeWidth: 2, color: c.surface),
-              )
-            else if (icon != null)
-              Icon(icon, size: 18, color: c.surface),
-            if (!loading && icon != null) const SizedBox(width: 8),
-            Text(
-              label,
-              style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.w600,
-                  color: c.surface),
+            Icon(Icons.error_rounded, size: 20, color: c.failed),
+            const SizedBox(width: ZbSpace.s12),
+            Expanded(
+              child: Text.rich(
+                TextSpan(
+                  style: ZbType.bodyM(c.textSecondary),
+                  children: [
+                    TextSpan(
+                      text: 'We couldn’t confirm it was you.',
+                      style: ZbType.bodyM(c.failed)
+                          .copyWith(fontWeight: FontWeight.w600),
+                    ),
+                    const TextSpan(
+                      text: ' Biometrics are still off and your PIN works as '
+                          'before. Try again, or skip for now.',
+                    ),
+                  ],
+                ),
+              ),
             ),
           ],
         ),
@@ -183,34 +193,78 @@ class _PrimaryButton extends StatelessWidget {
   }
 }
 
-class _SecondaryButton extends StatelessWidget {
-  final String label;
-  final VoidCallback? onTap;
-  final AppColors c;
+// ── Buttons (ZB-DS 04): 52 lg, radius 12, loading keeps width ──────────────
 
-  const _SecondaryButton(
-      {required this.label, required this.c, this.onTap});
+class _PrimaryButton extends StatelessWidget {
+  const _PrimaryButton({
+    required this.label,
+    required this.loadingLabel,
+    required this.loading,
+    required this.onPressed,
+  });
+  final String label;
+  final String loadingLabel;
+  final bool loading;
+  final VoidCallback onPressed;
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        width: double.infinity,
-        padding: const EdgeInsets.symmetric(vertical: 16),
-        decoration: BoxDecoration(
-          color: Colors.transparent,
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: c.border, width: 1.5),
+    final c = ZbColors.of(context);
+    final fg = c.surface; // white on ink (light), ink on off-white (dark)
+    return SizedBox(
+      height: 52,
+      child: FilledButton(
+        // Blocks repeat taps until the engine responds.
+        onPressed: loading ? null : onPressed,
+        style: FilledButton.styleFrom(
+          backgroundColor: c.actionPrimary,
+          foregroundColor: fg,
+          disabledBackgroundColor: c.actionPrimary,
+          disabledForegroundColor: fg,
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(ZbRadius.md)),
+          textStyle: ZbType.titleS(fg),
         ),
-        child: Text(
-          label,
-          textAlign: TextAlign.center,
-          style: TextStyle(
-              fontSize: 15,
-              fontWeight: FontWeight.w600,
-              color: c.textSecondary),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (loading) ...[
+              SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2, color: fg),
+              ),
+              const SizedBox(width: ZbSpace.s8),
+            ],
+            Text(loading ? loadingLabel : label),
+          ],
         ),
+      ),
+    );
+  }
+}
+
+class _TertiaryButton extends StatelessWidget {
+  const _TertiaryButton({required this.label, required this.onPressed});
+  final String label;
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = ZbColors.of(context);
+    return SizedBox(
+      height: 52,
+      child: TextButton(
+        onPressed: onPressed,
+        style: TextButton.styleFrom(
+          foregroundColor: c.textPrimary,
+          disabledForegroundColor: c.textMuted,
+          overlayColor: c.sunken,
+          shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(ZbRadius.md)),
+          textStyle: ZbType.titleS(c.textPrimary),
+        ),
+        child: Text(label),
       ),
     );
   }

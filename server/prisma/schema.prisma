@@ -20,9 +20,9 @@ model User {
   transactions_sent     Transaction[] @relation("sentTransactions")
   wallet                Wallet?
   bankAccount           BankAccount?
-  withdrawals           Withdrawal[]
-  messages_sent         Message[]     @relation("sentMessages")
   messages_received     Message[]     @relation("receivedMessages")
+  messages_sent         Message[]     @relation("sentMessages")
+  withdrawals           Withdrawal[]
 }
 
 model Wallet {
@@ -88,8 +88,8 @@ model Message {
   receiver_id String
   content     String
   created_at  DateTime @default(now())
-  sender      User     @relation("sentMessages", fields: [sender_id], references: [id])
   receiver    User     @relation("receivedMessages", fields: [receiver_id], references: [id])
+  sender      User     @relation("sentMessages", fields: [sender_id], references: [id])
 
   @@index([sender_id, receiver_id])
   @@index([receiver_id, sender_id])

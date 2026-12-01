@@ -1,26 +1,71 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../services/storage_service.dart';
 import 'login_screen.dart';
 import 'register_screen.dart';
 
-// ── Design tokens (matches login_screen.dart / register_screen.dart) ──
-const _bg = Color(0xFFF7F6F2);
-const _surface = Colors.white;
-const _textPrimary = Color(0xFF1A1A1A);
-const _textSecondary = Color(0xFF6B6B68);
-const _border = Color(0xFFE9E7E1);
+// ── ZB-DS semantic tokens (light) ──────────────────────────────────
+const _ink950 = Color(0xFF0E151C);
+const _ink700 = Color(0xFF3A4653);
+const _ink500 = Color(0xFF646C73);
+const _ink400 = Color(0xFF8E979F);
+const _volt = Color(0xFFC6F36B);
+const _paper = Color(0xFFF5F6F2); // bg.canvas
+const _surface = Colors.white; // bg.surface
+const _sunken = Color(0xFFECEEE8); // bg.sunken
+const _hairline = Color(0xFFE2E4DE); // border.hairline
+const _strong = Color(0xFFC9CDC4); // border.strong
+const _textOnSlab = Color(0xFFEEF1EC);
 
-const _purple = Color(0xFF534AB7);
-const _purpleDark = Color(0xFF26215C);
-const _accent = Color(0xFF4A2FCC);
+// Status colours (colour + bg)
+const _settled = Color(0xFF1E7046);
+const _pending = Color(0xFF9A5B00);
+const _pendingBg = Color(0xFFFBEFD8);
+const _failed = Color(0xFFB42318);
+const _offline = Color(0xFF45596B);
+const _offlineBg = Color(0xFFE5EBF0);
+
+// Motion
+const _easeStd = Cubic(0.2, 0, 0, 1);
+const _durSlow = Duration(milliseconds: 320);
+
+// ── Type ───────────────────────────────────────────────────────────
+// Geist / Geist Mono if bundled, otherwise the fallback stack.
+TextStyle _ts(double size,
+    {double? lh,
+      FontWeight w = FontWeight.w400,
+      Color c = _ink950,
+      double ls = 0}) =>
+    TextStyle(
+      fontFamily: 'Geist',
+      fontFamilyFallback: const ['Inter', 'Roboto'],
+      fontSize: size,
+      height: lh != null ? lh / size : null,
+      fontWeight: w,
+      color: c,
+      letterSpacing: size * ls,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+
+TextStyle _mono(double size, {Color c = _ink500, FontWeight w = FontWeight.w600}) =>
+    TextStyle(
+      fontFamily: 'GeistMono',
+      fontFamilyFallback: const ['RobotoMono', 'monospace'],
+      fontSize: size,
+      height: 14 / 11,
+      fontWeight: w,
+      color: c,
+      letterSpacing: size * 0.12,
+    );
 
 const _onboardingSeenKey = 'has_seen_onboarding';
 
 Future<void> _markOnboardingSeen() =>
     StorageService.setItem(_onboardingSeenKey, '1');
 
-/// Three swipeable intro slides (Skip + dots + next-arrow), followed by a
-/// final "Get Started / Sign In" screen once the user reaches the end.
+// ══════════════════════════════════════════════════════════════════
+//  Carousel
+// ══════════════════════════════════════════════════════════════════
 class OnboardingCarouselScreen extends StatefulWidget {
   const OnboardingCarouselScreen({super.key});
 
@@ -35,19 +80,22 @@ class _OnboardingCarouselScreenState extends State<OnboardingCarouselScreen> {
 
   static const _slides = [
     _SlideData(
-      title: "Send Money\nin a Snap",
-      subtitle: "Instant, secure and effortless\npayments to anyone.",
-      illustration: _SendMoneyIllustration(),
+      title: 'Spendable first.\nHeld in hatch.',
+      body:
+      'Your balance shows only what you can spend right now. Money waiting on a payment is hatched, never mixed in.',
+      illustration: _SlabIllustration(),
     ),
     _SlideData(
-      title: "Pay, Split, Share",
-      subtitle: "Split bills, collect funds and\nmanage expenses with friends.",
-      illustration: _SplitShareIllustration(),
+      title: 'Offline is a mode,\nnot an error.',
+      body:
+      'No signal? Payments are saved on your phone and sent when you’re back online.',
+      illustration: _OfflineIllustration(),
     ),
     _SlideData(
-      title: "Works Even\nWithout Internet",
-      subtitle: "Bank-grade security keeps every\noffline payment protected.",
-      illustration: _OfflineSafeIllustration(),
+      title: 'Only “Settled”\nmeans paid.',
+      body:
+      'Every payment says exactly where it is. We never call it paid until the server does.',
+      illustration: _StatesIllustration(),
     ),
   ];
 
@@ -55,7 +103,6 @@ class _OnboardingCarouselScreenState extends State<OnboardingCarouselScreen> {
     _markOnboardingSeen();
     // push (not pushReplacement) — keeps AppRoot's route at the bottom of
     // the stack so it can be popped back to on successful login/register.
-    // See the note in splash_screen.dart for why this matters.
     Navigator.of(context).push(
       MaterialPageRoute(builder: (_) => const _OnboardingFinalScreen()),
     );
@@ -64,11 +111,13 @@ class _OnboardingCarouselScreenState extends State<OnboardingCarouselScreen> {
   void _next() {
     if (_page == _slides.length - 1) {
       _goToFinal();
+      return;
+    }
+    // Reduced motion: no slide animation.
+    if (MediaQuery.of(context).disableAnimations) {
+      _controller.jumpToPage(_page + 1);
     } else {
-      _controller.nextPage(
-        duration: const Duration(milliseconds: 350),
-        curve: Curves.easeOut,
-      );
+      _controller.nextPage(duration: _durSlow, curve: _easeStd);
     }
   }
 
@@ -80,72 +129,79 @@ class _OnboardingCarouselScreenState extends State<OnboardingCarouselScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: _bg,
-      body: SafeArea(
-        child: Column(
-          children: [
-            Expanded(
-              child: PageView.builder(
-                controller: _controller,
-                itemCount: _slides.length,
-                onPageChanged: (i) => setState(() => _page = i),
-                itemBuilder: (context, i) => _SlideView(data: _slides[i]),
+    final isLast = _page == _slides.length - 1;
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.dark,
+      child: Scaffold(
+        backgroundColor: _paper,
+        body: SafeArea(
+          child: Column(
+            children: [
+              // Header: ledger counter + Skip (tertiary)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 4, 8, 0),
+                child: Row(
+                  children: [
+                    Text(
+                      '0${_page + 1} / 0${_slides.length}',
+                      style: _mono(11),
+                    ),
+                    const Spacer(),
+                    TextButton(
+                      onPressed: _goToFinal,
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(64, 48),
+                        foregroundColor: _ink700,
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12)),
+                      ),
+                      child: Text('Skip',
+                          style: _ts(15, w: FontWeight.w600, c: _ink700)),
+                    ),
+                  ],
+                ),
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(24, 0, 24, 20),
-              child: Row(
-                children: [
-                  GestureDetector(
-                    onTap: _goToFinal,
-                    child: const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 12),
-                      child: Text(
-                        "Skip",
-                        style: TextStyle(
-                          color: _textSecondary,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
+              Expanded(
+                child: PageView.builder(
+                  controller: _controller,
+                  itemCount: _slides.length,
+                  onPageChanged: (i) => setState(() => _page = i),
+                  itemBuilder: (context, i) => _SlideView(data: _slides[i]),
+                ),
+              ),
+              // Footer: rule indicators + primary button
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+                child: Column(
+                  children: [
+                    Row(
+                      children: List.generate(
+                        _slides.length,
+                            (i) => AnimatedContainer(
+                          duration: const Duration(milliseconds: 200),
+                          curve: _easeStd,
+                          margin: const EdgeInsets.only(right: 6),
+                          width: i == _page ? 24 : 8,
+                          height: 3,
+                          decoration: BoxDecoration(
+                            color: i == _page ? _ink950 : _strong,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
                         ),
                       ),
                     ),
-                  ),
-                  const Spacer(),
-                  Row(
-                    children: List.generate(
-                      _slides.length,
-                          (i) => AnimatedContainer(
-                        duration: const Duration(milliseconds: 250),
-                        margin: const EdgeInsets.symmetric(horizontal: 3),
-                        width: i == _page ? 20 : 6,
-                        height: 6,
-                        decoration: BoxDecoration(
-                          color: i == _page ? _accent : _border,
-                          borderRadius: BorderRadius.circular(3),
-                        ),
-                      ),
+                    const SizedBox(height: 20),
+                    _ZbButton(
+                      label: isLast ? 'Continue' : 'Next',
+                      background: _ink950,
+                      foreground: Colors.white,
+                      onTap: _next,
                     ),
-                  ),
-                  const Spacer(),
-                  InkWell(
-                    onTap: _next,
-                    borderRadius: BorderRadius.circular(28),
-                    child: Container(
-                      width: 52,
-                      height: 52,
-                      decoration: const BoxDecoration(
-                        color: _accent,
-                        shape: BoxShape.circle,
-                      ),
-                      child: const Icon(Icons.arrow_forward_rounded,
-                          color: Colors.white, size: 22),
-                    ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -154,11 +210,11 @@ class _OnboardingCarouselScreenState extends State<OnboardingCarouselScreen> {
 
 class _SlideData {
   final String title;
-  final String subtitle;
+  final String body;
   final Widget illustration;
   const _SlideData({
     required this.title,
-    required this.subtitle,
+    required this.body,
     required this.illustration,
   });
 }
@@ -170,31 +226,24 @@ class _SlideView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(32, 24, 32, 0),
+      padding: const EdgeInsets.symmetric(horizontal: 20),
       child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const SizedBox(height: 24),
-          Expanded(child: Center(child: data.illustration)),
-          Text(
-            data.title,
-            textAlign: TextAlign.center,
-            style: const TextStyle(
-              fontSize: 28,
-              fontWeight: FontWeight.w800,
-              color: _textPrimary,
-              height: 1.2,
+          Expanded(
+            child: Center(
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: SizedBox(width: 335, child: data.illustration),
+              ),
             ),
           ),
-          const SizedBox(height: 14),
-          Text(
-            data.subtitle,
-            textAlign: TextAlign.center,
-            style: const TextStyle(
-              fontSize: 15,
-              color: _textSecondary,
-              height: 1.5,
-            ),
-          ),
+          Container(height: 1, color: _ink950), // ledger rule
+          const SizedBox(height: 20),
+          Text(data.title,
+              style: _ts(28, lh: 32, w: FontWeight.w600, ls: -0.02)),
+          const SizedBox(height: 12),
+          Text(data.body, style: _ts(17, lh: 24, c: _ink700)),
           const SizedBox(height: 24),
         ],
       ),
@@ -202,274 +251,99 @@ class _SlideView extends StatelessWidget {
   }
 }
 
-// ── Illustration 1: Send Money in a Snap ───────────────────────────
-class _SendMoneyIllustration extends StatelessWidget {
-  const _SendMoneyIllustration();
+// ══════════════════════════════════════════════════════════════════
+//  Illustrations — built from real components
+// ══════════════════════════════════════════════════════════════════
 
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      width: 220,
-      height: 200,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          Positioned(
-            left: 10,
-            top: 30,
-            child: Transform.rotate(
-              angle: -0.18,
-              child: Container(
-                width: 130,
-                height: 150,
-                decoration: BoxDecoration(
-                  gradient: const LinearGradient(
-                    begin: Alignment.topLeft,
-                    end: Alignment.bottomRight,
-                    colors: [_purple, _accent],
-                  ),
-                  borderRadius: BorderRadius.circular(28),
-                  boxShadow: [
-                    BoxShadow(
-                      color: _accent.withValues(alpha: 0.35),
-                      blurRadius: 24,
-                      offset: const Offset(0, 14),
-                    ),
-                  ],
-                ),
-                alignment: Alignment.center,
-                child: const Icon(Icons.send_rounded,
-                    color: Colors.white, size: 46),
-              ),
-            ),
-          ),
-          Positioned(
-            right: 6,
-            bottom: 24,
-            child: Transform.rotate(
-              angle: 0.14,
-              child: Container(
-                width: 96,
-                height: 110,
-                decoration: BoxDecoration(
-                  color: _surface,
-                  borderRadius: BorderRadius.circular(24),
-                  border: Border.all(color: _border),
-                  boxShadow: const [
-                    BoxShadow(
-                        color: Color(0x14000000),
-                        blurRadius: 18,
-                        offset: Offset(0, 10)),
-                  ],
-                ),
-                alignment: Alignment.center,
-                child: const Icon(Icons.sentiment_satisfied_alt_rounded,
-                    color: _accent, size: 40),
-              ),
-            ),
-          ),
-          const Positioned(
-            top: 0,
-            right: 30,
-            child: Icon(Icons.bolt_rounded, color: _accent, size: 22),
-          ),
-          const Positioned(
-            top: 14,
-            right: 50,
-            child: Icon(Icons.bolt_rounded, color: _accent, size: 16),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ── Illustration 2: Pay, Split, Share ───────────────────────────────
-class _SplitShareIllustration extends StatelessWidget {
-  const _SplitShareIllustration();
-
-  static const _avatars = [
-    (Color(0xFFD6E4FF), Icons.face_rounded, Alignment(-0.75, -0.75)),
-    (Color(0xFFFFDDE1), Icons.tag_faces_rounded, Alignment(0.75, -0.75)),
-    (Color(0xFFF3DDFF), Icons.sentiment_satisfied_alt_rounded,
-    Alignment(-0.75, 0.75)),
-    (Color(0xFFD4F5E5), Icons.account_circle_rounded, Alignment(0.75, 0.75)),
-  ];
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      width: 220,
-      height: 200,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          for (final (color, icon, alignment) in _avatars)
-            Align(
-              alignment: alignment,
-              child: Container(
-                width: 76,
-                height: 76,
-                decoration: BoxDecoration(
-                  color: color,
-                  shape: BoxShape.circle,
-                  border: Border.all(color: _surface, width: 3),
-                  boxShadow: const [
-                    BoxShadow(
-                        color: Color(0x14000000),
-                        blurRadius: 10,
-                        offset: Offset(0, 6)),
-                  ],
-                ),
-                alignment: Alignment.center,
-                child: Icon(icon, size: 34, color: _purpleDark),
-              ),
-            ),
-          Container(
-            width: 84,
-            height: 84,
-            decoration: BoxDecoration(
-              gradient: const LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [_purple, _accent],
-              ),
-              shape: BoxShape.circle,
-              border: Border.all(color: _bg, width: 4),
-              boxShadow: [
-                BoxShadow(
-                  color: _accent.withValues(alpha: 0.35),
-                  blurRadius: 20,
-                  offset: const Offset(0, 10),
-                ),
-              ],
-            ),
-            alignment: Alignment.center,
-            child: const Icon(Icons.groups_rounded,
-                color: Colors.white, size: 38),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ── Illustration 3: Works Even Without Internet ─────────────────────
-class _OfflineSafeIllustration extends StatelessWidget {
-  const _OfflineSafeIllustration();
-
-  @override
-  Widget build(BuildContext context) {
-    return SizedBox(
-      width: 240,
-      height: 200,
-      child: Stack(
-        alignment: Alignment.center,
-        children: [
-          Container(
-            width: 110,
-            height: 170,
-            decoration: BoxDecoration(
-              color: _surface,
-              borderRadius: BorderRadius.circular(26),
-              border: Border.all(color: _purple, width: 2.5),
-              boxShadow: const [
-                BoxShadow(
-                    color: Color(0x1A000000),
-                    blurRadius: 20,
-                    offset: Offset(0, 12)),
-              ],
-            ),
-            alignment: Alignment.center,
-            child: Container(
-              width: 44,
-              height: 44,
-              decoration: const BoxDecoration(
-                color: _accent,
-                shape: BoxShape.circle,
-              ),
-              child: const Icon(Icons.bolt_rounded,
-                  color: Colors.white, size: 24),
-            ),
-          ),
-          Positioned(
-            left: 0,
-            top: 18,
-            child: _Chip(
-              icon: Icons.lock_rounded,
-              iconColor: const Color(0xFF16A34A),
-              iconBg: const Color(0xFFDCFCE7),
-              label: "Secure",
-            ),
-          ),
-          Positioned(
-            right: 0,
-            top: 66,
-            child: _Chip(
-              icon: Icons.verified_rounded,
-              iconColor: _accent,
-              iconBg: const Color(0xFFEDE9FF),
-              label: "Reliable",
-            ),
-          ),
-          Positioned(
-            left: 6,
-            bottom: 10,
-            child: _Chip(
-              icon: Icons.wifi_off_rounded,
-              iconColor: const Color(0xFF2563EB),
-              iconBg: const Color(0xFFDBEAFE),
-              label: "Always with you",
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _Chip extends StatelessWidget {
-  final IconData icon;
-  final Color iconColor;
-  final Color iconBg;
-  final String label;
-  const _Chip({
-    required this.icon,
-    required this.iconColor,
-    required this.iconBg,
-    required this.label,
-  });
+// 1 · Wallet Slab (state B: offline, 2 payments held)
+class _SlabIllustration extends StatelessWidget {
+  const _SlabIllustration();
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
-        color: _surface,
-        borderRadius: BorderRadius.circular(14),
-        boxShadow: const [
-          BoxShadow(
-              color: Color(0x1A000000), blurRadius: 12, offset: Offset(0, 6)),
-        ],
+        color: _ink950,
+        borderRadius: BorderRadius.circular(12),
       ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Container(
-            width: 22,
-            height: 22,
-            decoration: BoxDecoration(color: iconBg, shape: BoxShape.circle),
-            alignment: Alignment.center,
-            child: Icon(icon, size: 13, color: iconColor),
+          Text('AVAILABLE TO SPEND', style: _mono(11, c: _ink400)),
+          const SizedBox(height: 12),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text('₹',
+                    style: _ts(40 * 0.62,
+                        w: FontWeight.w600, c: _textOnSlab)),
+              ),
+              const SizedBox(width: 2),
+              Text.rich(
+                TextSpan(children: [
+                  TextSpan(
+                      text: '7,750',
+                      style: _ts(40,
+                          lh: 44, w: FontWeight.w600, c: _textOnSlab, ls: -0.035)),
+                  TextSpan(
+                      text: '.50',
+                      style: _ts(40,
+                          lh: 44, w: FontWeight.w600, c: _ink400, ls: -0.035)),
+                ]),
+              ),
+            ],
           ),
-          const SizedBox(width: 6),
-          Text(
-            label,
-            style: const TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w700,
-              color: _textPrimary,
+          const SizedBox(height: 16),
+          // Split bar: volt = available, hatch = held (24px floor)
+          SizedBox(
+            height: 6,
+            child: Row(
+              children: [
+                Expanded(
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: _volt,
+                      borderRadius: BorderRadius.circular(3),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 3),
+                SizedBox(
+                  width: 24,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(3),
+                    child: CustomPaint(
+                      painter: _HatchPainter(const Color(0xFFB7BFC6)),
+                    ),
+                  ),
+                ),
+              ],
             ),
+          ),
+          const SizedBox(height: 16),
+          Container(height: 1, color: const Color(0xFF26323D)),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(2),
+                  child: CustomPaint(
+                    painter: _HatchPainter(const Color(0xFFB7BFC6)),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text('₹490 held for 2 payments',
+                  style: _ts(15, lh: 22, c: _textOnSlab)),
+              const Spacer(),
+              Text('Why?', style: _ts(13, lh: 18, c: _ink400)),
+            ],
           ),
         ],
       ),
@@ -477,118 +351,245 @@ class _Chip extends StatelessWidget {
   }
 }
 
-// ── Final screen: "Ready to simplify your payments?" ───────────────
+// 2 · Hollow bars + Baseline, with the Offline band
+class _OfflineIllustration extends StatelessWidget {
+  const _OfflineIllustration();
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SizedBox(
+          width: 120,
+          height: 120,
+          child: CustomPaint(
+            painter: _MarkPainter(bars: _ink500, baseline: _volt),
+          ),
+        ),
+        const SizedBox(height: 28),
+        Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(16),
+          decoration: BoxDecoration(
+            color: _offlineBg,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SizedBox(
+                width: 20,
+                height: 20,
+                child: CustomPaint(
+                  painter: _MarkPainter(bars: _offline, baseline: _offline),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Text.rich(
+                  TextSpan(children: [
+                    TextSpan(
+                        text: 'You’re offline. ',
+                        style: _ts(15, lh: 22, w: FontWeight.w600, c: _ink950)),
+                    TextSpan(
+                        text:
+                        'Payments still work. They’re saved on your phone and sync when you reconnect.',
+                        style: _ts(15, lh: 22, c: _ink700)),
+                  ]),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+// 3 · Transaction rows with the money-state vocabulary
+enum _Tx { settled, waiting, failed }
+
+class _StatesIllustration extends StatelessWidget {
+  const _StatesIllustration();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: _surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _hairline),
+      ),
+      child: const Column(
+        children: [
+          _TxRow(
+              name: 'Kiran Tea Stall',
+              meta: 'Sent · 14:32',
+              amount: '−₹40',
+              state: _Tx.settled),
+          Divider(height: 1, color: _hairline),
+          _TxRow(
+              name: 'Sharma Medicals',
+              meta: 'Sent offline · 09:48',
+              amount: '−₹450',
+              state: _Tx.waiting),
+          Divider(height: 1, color: _hairline),
+          _TxRow(
+              name: 'zb.unknown.42',
+              meta: 'Sent offline · Yesterday',
+              amount: '₹2,000',
+              state: _Tx.failed),
+        ],
+      ),
+    );
+  }
+}
+
+class _TxRow extends StatelessWidget {
+  final String name;
+  final String meta;
+  final String amount;
+  final _Tx state;
+  const _TxRow({
+    required this.name,
+    required this.meta,
+    required this.amount,
+    required this.state,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final (IconData icon, String word, Color color) = switch (state) {
+      _Tx.settled => (Icons.check_circle_rounded, 'Settled', _settled),
+      _Tx.waiting => (Icons.timelapse_rounded, 'Waiting to sync', _pending),
+      _Tx.failed => (Icons.close_rounded, 'Failed · returned', _failed),
+    };
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(name, style: _ts(17, lh: 22, w: FontWeight.w600)),
+                const SizedBox(height: 2),
+                Text(meta, style: _ts(13, lh: 18, c: _ink500)),
+              ],
+            ),
+          ),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              Text(
+                amount,
+                style: _ts(17, lh: 22, w: FontWeight.w600,
+                    c: state == _Tx.failed ? _ink500 : _ink950)
+                    .copyWith(
+                  decoration: state == _Tx.failed
+                      ? TextDecoration.lineThrough
+                      : TextDecoration.none,
+                ),
+              ),
+              // Pending amounts carry the 3px hatched underline
+              if (state == _Tx.waiting)
+                Container(
+                  margin: const EdgeInsets.only(top: 1),
+                  width: 52,
+                  height: 3,
+                  child: CustomPaint(painter: _HatchPainter(_pending)),
+                )
+              else
+                const SizedBox(height: 4),
+              const SizedBox(height: 2),
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(icon, size: 14, color: color),
+                  const SizedBox(width: 4),
+                  Text(word,
+                      style: _ts(13, lh: 18, w: FontWeight.w600, c: color)),
+                ],
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ══════════════════════════════════════════════════════════════════
+//  Final screen — port of the dark "Welcome" screen
+// ══════════════════════════════════════════════════════════════════
 class _OnboardingFinalScreen extends StatelessWidget {
   const _OnboardingFinalScreen();
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: _bg,
-      body: SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(28, 0, 28, 24),
-          child: Column(
-            children: [
-              const Spacer(flex: 3),
-              Container(
-                width: 88,
-                height: 88,
-                clipBehavior: Clip.antiAlias,
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(22),
-                  boxShadow: [
-                    BoxShadow(
-                      color: _accent.withValues(alpha: 0.35),
-                      blurRadius: 24,
-                      offset: const Offset(0, 12),
-                    ),
-                  ],
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.light,
+      child: Scaffold(
+        backgroundColor: _ink950,
+        body: SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 24, 20, 20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('zerobars',
+                    style: _ts(28, lh: 32, w: FontWeight.w600,
+                        c: _textOnSlab, ls: -0.03)),
+                const SizedBox(height: 56),
+                Text(
+                  'Payments that keep\nmoving, even when\nyour internet doesn’t.',
+                  style: _ts(40, lh: 46, w: FontWeight.w600,
+                      c: _textOnSlab, ls: -0.03),
                 ),
-                child: Image.asset(
-                  'assets/icon/app_icon_NP.png',
-                  fit: BoxFit.cover,
+                const SizedBox(height: 16),
+                Text(
+                  'Pay and get paid offline. We sync it the moment you’re back.',
+                  style: _ts(17, lh: 24, c: const Color(0xFFB7BFC6)),
                 ),
-              ),
-              const SizedBox(height: 20),
-              Stack(
-                alignment: Alignment.center,
-                children: [
-                  Container(
-                    width: 180,
-                    height: 100,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      boxShadow: [
-                        BoxShadow(
-                          color: _accent.withValues(alpha: 0.25),
-                          blurRadius: 60,
-                          spreadRadius: 6,
-                        ),
-                      ],
-                    ),
+                const SizedBox(height: 40),
+                SizedBox(
+                  width: 64,
+                  height: 64,
+                  child: CustomPaint(
+                    painter: _MarkPainter(
+                        bars: const Color(0xFF8E979F),
+                        baseline: const Color(0xFFB7BFC6)),
                   ),
-                  RichText(
-                    text: const TextSpan(
-                      style: TextStyle(
-                        fontSize: 44,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: -1,
-                      ),
-                      children: [
-                        TextSpan(
-                            text: "Zero", style: TextStyle(color: _purpleDark)),
-                        TextSpan(text: "Bars", style: TextStyle(color: _accent)),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 28),
-              const Text(
-                "Ready to simplify\nyour payments?",
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 26,
-                  fontWeight: FontWeight.w800,
-                  color: _textPrimary,
-                  height: 1.3,
                 ),
-              ),
-              const Spacer(flex: 4),
-              _PrimaryButton(
-                label: "Get Started",
-                onTap: () {
-                  // push, not pushReplacement — see splash_screen.dart.
-                  Navigator.of(context).push(
-                    MaterialPageRoute(builder: (_) => const RegisterScreen()),
-                  );
-                },
-              ),
-              const SizedBox(height: 20),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  const Text("Already have an account? ",
-                      style: TextStyle(fontSize: 14, color: _textSecondary)),
-                  GestureDetector(
-                    onTap: () {
-                      Navigator.of(context).push(
-                        MaterialPageRoute(builder: (_) => const LoginScreen()),
-                      );
-                    },
-                    child: const Text(
-                      "Sign In",
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
-                        color: _accent,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ],
+                const Spacer(),
+                _ZbButton(
+                  label: 'Create account',
+                  background: _volt,
+                  foreground: _ink950,
+                  onTap: () {
+                    // push, not pushReplacement — see splash_screen.dart.
+                    Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => const RegisterScreen()),
+                    );
+                  },
+                ),
+                const SizedBox(height: 12),
+                _ZbButton(
+                  label: 'Log in',
+                  background: Colors.transparent,
+                  foreground: _textOnSlab,
+                  border: _textOnSlab,
+                  onTap: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(builder: (_) => const LoginScreen()),
+                    );
+                  },
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -596,46 +597,127 @@ class _OnboardingFinalScreen extends StatelessWidget {
   }
 }
 
-class _PrimaryButton extends StatelessWidget {
+// ══════════════════════════════════════════════════════════════════
+//  Shared button (52 · radius 12 · flat)
+// ══════════════════════════════════════════════════════════════════
+class _ZbButton extends StatelessWidget {
   final String label;
+  final Color background;
+  final Color foreground;
+  final Color? border;
   final VoidCallback onTap;
-  const _PrimaryButton({required this.label, required this.onTap});
+  const _ZbButton({
+    required this.label,
+    required this.background,
+    required this.foreground,
+    required this.onTap,
+    this.border,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      width: double.infinity,
-      height: 56,
-      decoration: BoxDecoration(
-        color: _accent,
-        borderRadius: BorderRadius.circular(16),
-        boxShadow: [
-          BoxShadow(
-            color: _accent.withValues(alpha: 0.35),
-            blurRadius: 20,
-            offset: const Offset(0, 10),
-          ),
-        ],
-      ),
+    return Semantics(
+      button: true,
+      label: label,
       child: Material(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(16),
+        color: background,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(12),
+          side: border != null
+              ? BorderSide(color: border!, width: 1)
+              : BorderSide.none,
+        ),
         child: InkWell(
-          borderRadius: BorderRadius.circular(16),
+          borderRadius: BorderRadius.circular(12),
           onTap: onTap,
-          child: Center(
-            child: Text(
-              label,
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 16,
-                fontWeight: FontWeight.w700,
-                letterSpacing: 0.3,
-              ),
+          child: SizedBox(
+            width: double.infinity,
+            height: 52,
+            child: Center(
+              child: Text(label,
+                  style: _ts(17, w: FontWeight.w600, c: foreground)),
             ),
           ),
         ),
       ),
     );
   }
+}
+
+// ══════════════════════════════════════════════════════════════════
+//  Painters
+// ══════════════════════════════════════════════════════════════════
+
+/// The hatch: "held, not spendable". 135° · 1.5px lines · 7px apart.
+class _HatchPainter extends CustomPainter {
+  final Color color;
+  const _HatchPainter(this.color);
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    canvas.save();
+    canvas.clipRect(Offset.zero & size);
+    final p = Paint()
+      ..color = color
+      ..strokeWidth = 1.5
+      ..style = PaintingStyle.stroke;
+    const step = 7.0 * 1.4142; // 7px perpendicular spacing
+    for (double x = -size.height; x < size.width + size.height; x += step) {
+      canvas.drawLine(Offset(x, size.height), Offset(x + size.height, 0), p);
+    }
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(_HatchPainter old) => old.color != color;
+}
+
+/// The mark: hollow bars (signal absent) over a solid Baseline.
+class _MarkPainter extends CustomPainter {
+  final Color bars;
+  final Color baseline;
+  const _MarkPainter({required this.bars, required this.baseline});
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final s = size.width;
+    final small = s < 24; // below 24px: baseline only, no outlines
+    final stroke = (s * 0.045).clamp(1.2, 4.0);
+
+    if (!small) {
+      final stroke0 = Paint()
+        ..color = bars
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = stroke;
+      final barW = s * 0.14;
+      final gap = s * 0.08;
+      final total = barW * 4 + gap * 3;
+      final left = (s - total) / 2;
+      final bottom = s * 0.72;
+      const heights = [0.22, 0.42, 0.62, 0.82];
+      for (var i = 0; i < 4; i++) {
+        final h = s * heights[i] * 0.72;
+        final r = RRect.fromRectAndRadius(
+          Rect.fromLTWH(left + i * (barW + gap), bottom - h, barW, h),
+          Radius.circular(barW * 0.25),
+        );
+        canvas.drawRRect(r, stroke0);
+      }
+    }
+
+    final bl = Paint()..color = baseline;
+    final blH = (s * 0.07).clamp(2.0, 6.0);
+    final blW = small ? s * 0.7 : s * 0.78;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTWH((s - blW) / 2, s * 0.80, blW, blH),
+        Radius.circular(blH / 2),
+      ),
+      bl,
+    );
+  }
+
+  @override
+  bool shouldRepaint(_MarkPainter old) =>
+      old.bars != bars || old.baseline != baseline;
 }

@@ -1,365 +1,61 @@
-import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'dart:math';
-import 'package:provider/provider.dart';
-import '../providers/auth_provider.dart';
-import '../providers/theme_provider.dart';
-import '../app_colors.dart';
-import '../services/api_service.dart';
-import '../services/contact_cache_service.dart';
-import 'contact_history_screen.dart';
-import 'scanner_screen.dart';
+import 'dart:async';
+import 'dart:ui' as ui;
+
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:dio/dio.dart';
-import '../offline/transaction_engine.dart';
-import '../offline/wallet_engine.dart';
-import '../sms_payment/sms_payment_service.dart';
-import 'package:audioplayers/audioplayers.dart';
-import '../widgets/app_feedback.dart';
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import 'package:zerobars/screens/payment_sheet_screen.dart';
+import '../providers/auth_provider.dart';
+import '../providers/theme_provider.dart';
+import '../services/api_service.dart';
+import '../services/contact_cache_service.dart';
+import 'scanner_screen.dart';
 
-// ─── Success Modal ─────────────────────────────────────────────────────────
-class SuccessModal extends StatefulWidget {
-  final bool visible;
-  final String amount;
-  final String successReceiver;
-  final String transactionId;
-  final String mode;
-  final String timestamp;
-  final VoidCallback onDone;
-  final AppColors c;
+// ─────────────────────────────────────────────────────────────────────────────
+// ZeroBars tokens (ZB-DS v1.0). Same set as the other restyled screens.
+// ─────────────────────────────────────────────────────────────────────────────
+class _Zb {
+  const _Zb(this.dark);
+  final bool dark;
 
-  const SuccessModal({
-    Key? key,
-    required this.visible,
-    required this.amount,
-    required this.successReceiver,
-    required this.transactionId,
-    required this.mode,
-    required this.timestamp,
-    required this.onDone,
-    required this.c,
-  }) : super(key: key);
+  static const ink = Color(0xFF0E151C);
 
-  @override
-  State<SuccessModal> createState() => _SuccessModalState();
+  Color get canvas => dark ? const Color(0xFF0B1117) : const Color(0xFFF5F6F2);
+  Color get surface => dark ? const Color(0xFF121A22) : const Color(0xFFFFFFFF);
+  Color get sunken => dark ? const Color(0xFF070B0F) : const Color(0xFFECEEE8);
+  Color get textPrimary =>
+      dark ? const Color(0xFFEEF1EC) : const Color(0xFF0E151C);
+  Color get textSecondary =>
+      dark ? const Color(0xFFB7BFC6) : const Color(0xFF3A4653);
+  Color get textMuted =>
+      dark ? const Color(0xFF8E979F) : const Color(0xFF646C73);
+  Color get hairline =>
+      dark ? const Color(0xFF26323D) : const Color(0xFFE2E4DE);
+  Color get strong => dark ? const Color(0xFF3A4653) : const Color(0xFFC9CDC4);
+  Color get actionPrimary =>
+      dark ? const Color(0xFFEEF1EC) : const Color(0xFF0E151C);
+  Color get failed => dark ? const Color(0xFFFF8A7A) : const Color(0xFFB42318);
+  Color get failedBg =>
+      dark ? const Color(0x29FF8A7A) : const Color(0xFFFBE5E2);
+  Color get offline => dark ? const Color(0xFFA9B9C7) : const Color(0xFF45596B);
+  Color get offlineBg =>
+      dark ? const Color(0x24A9B9C7) : const Color(0xFFE5EBF0);
 }
 
-class _SuccessModalState extends State<SuccessModal>
-    with TickerProviderStateMixin {
-  late AnimationController _scaleController;
-  late AnimationController _checkController;
-  late AnimationController _amountController;
-  late AnimationController _subtitleController;
-  late AnimationController _rippleController;
-  late AnimationController _particleController;
-
-  late Animation<double> _checkAnim;
-  late Animation<double> _amountAnim;
-  late Animation<double> _subtitleAnim;
-  late Animation<double> _particleAnim;
-
-  final AudioPlayer _player = AudioPlayer();
-
-  List<Color> get particleColors => [
-    widget.c.teal,
-    widget.c.purple,
-    widget.c.purpleLight,
-    widget.c.textPrimary,
-    widget.c.textSecondary,
-    widget.c.teal,
-    widget.c.purple,
-    Colors.white,
-  ];
-
-  final List<double> particleAngles = [0, 45, 90, 135, 180, 225, 270, 315];
-
-  @override
-  void initState() {
-    super.initState();
-    _scaleController = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 400));
-    _checkController = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 500));
-    _amountController = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 400));
-    _subtitleController = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 400));
-    _rippleController = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 1200))
-      ..repeat();
-    _particleController = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 700));
-
-    _checkAnim =
-        CurvedAnimation(parent: _checkController, curve: Curves.easeOut);
-    _amountAnim =
-        CurvedAnimation(parent: _amountController, curve: Curves.elasticOut);
-    _subtitleAnim =
-        CurvedAnimation(parent: _subtitleController, curve: Curves.easeIn);
-    _particleAnim =
-        CurvedAnimation(parent: _particleController, curve: Curves.easeOut);
-
-    if (widget.visible) _startAnimations();
-  }
-
-  void _startAnimations() {
-    HapticFeedback.heavyImpact();
-    _player.play(AssetSource('sounds/success.mp3'));
-    Future.delayed(const Duration(milliseconds: 300),
-            () => mounted ? HapticFeedback.mediumImpact() : null);
-    _scaleController.forward();
-    Future.delayed(const Duration(milliseconds: 200),
-            () => mounted ? _checkController.forward() : null);
-    Future.delayed(const Duration(milliseconds: 300),
-            () => mounted ? _particleController.forward() : null);
-    Future.delayed(const Duration(milliseconds: 500),
-            () => mounted ? _amountController.forward() : null);
-    Future.delayed(const Duration(milliseconds: 700),
-            () => mounted ? _subtitleController.forward() : null);
-  }
-
-  void _resetAnimations() {
-    _scaleController.reset();
-    _checkController.reset();
-    _amountController.reset();
-    _subtitleController.reset();
-    _particleController.reset();
-  }
-
-  @override
-  void didUpdateWidget(SuccessModal oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.visible && !oldWidget.visible) {
-      _resetAnimations();
-      _startAnimations();
-    } else if (!widget.visible && oldWidget.visible) {
-      _resetAnimations();
-    }
-  }
-
-  @override
-  void dispose() {
-    _player.dispose();
-    _scaleController.dispose();
-    _checkController.dispose();
-    _amountController.dispose();
-    _subtitleController.dispose();
-    _rippleController.dispose();
-    _particleController.dispose();
-    super.dispose();
-  }
-
-  Widget _detailRow(String label, String value) {
-    final c = widget.c;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(label,
-            style: TextStyle(
-                fontSize: 11,
-                fontWeight: FontWeight.w500,
-                color: c.textSecondary)),
-        const SizedBox(height: 2),
-        Text(value,
-            style: TextStyle(
-                fontSize: 13,
-                fontWeight: FontWeight.w600,
-                color: c.textPrimary)),
-      ],
+TextStyle _ts(double size, FontWeight w, Color color,
+    {double? h, double ls = 0, bool mono = false}) =>
+    TextStyle(
+      fontFamily: mono ? 'GeistMono' : 'Geist',
+      fontFamilyFallback: const ['Inter', 'Roboto'],
+      fontSize: size,
+      fontWeight: w,
+      color: color,
+      height: h != null ? h / size : null,
+      letterSpacing: ls,
+      fontFeatures: const [ui.FontFeature.tabularFigures()],
     );
-  }
 
-  @override
-  Widget build(BuildContext context) {
-    if (!widget.visible) return const SizedBox.shrink();
-    final c = widget.c;
-
-    return Dialog(
-      backgroundColor: Colors.transparent,
-      child: ScaleTransition(
-        scale: _scaleController,
-        child: Container(
-          padding: const EdgeInsets.all(28),
-          decoration: BoxDecoration(
-            color: c.surface,
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(color: c.border, width: 1),
-            boxShadow: [
-              BoxShadow(
-                  color: Colors.black.withOpacity(0.2),
-                  blurRadius: 24,
-                  offset: const Offset(0, 8)),
-            ],
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              SizedBox(
-                width: 120,
-                height: 120,
-                child: Stack(
-                  alignment: Alignment.center,
-                  children: [
-                    ...List.generate(3, (i) {
-                      return AnimatedBuilder(
-                        animation: _rippleController,
-                        builder: (_, __) {
-                          final offset = i * 0.33;
-                          final value =
-                              (_rippleController.value + offset) % 1.0;
-                          final opacity = value < 0.3
-                              ? value / 0.3 * 0.35
-                              : (1 - value) / 0.7 * 0.35;
-                          return Transform.scale(
-                            scale: 0.6 + value * 1.6,
-                            child: Opacity(
-                              opacity: opacity.clamp(0.0, 1.0),
-                              child: Container(
-                                width: 100,
-                                height: 100,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  border: Border.all(
-                                      color: c.teal, width: 2.5),
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                      );
-                    }),
-                    ...List.generate(8, (i) {
-                      final angle = particleAngles[i] * pi / 180;
-                      const distance = 60.0;
-                      return AnimatedBuilder(
-                        animation: _particleAnim,
-                        builder: (_, __) {
-                          final v = _particleAnim.value;
-                          return Transform.translate(
-                            offset: Offset(
-                              cos(angle) * distance * v,
-                              sin(angle) * distance * v,
-                            ),
-                            child: Opacity(
-                              opacity: v < 0.5 ? v * 2 : (1 - v) * 2,
-                              child: Container(
-                                width: 8,
-                                height: 8,
-                                decoration: BoxDecoration(
-                                  color: particleColors[i],
-                                  borderRadius: BorderRadius.circular(4),
-                                ),
-                              ),
-                            ),
-                          );
-                        },
-                      );
-                    }),
-                    ScaleTransition(
-                      scale: _checkAnim,
-                      child: Container(
-                        width: 80,
-                        height: 80,
-                        decoration: BoxDecoration(
-                          color: c.successBg,
-                          shape: BoxShape.circle,
-                        ),
-                        child: Icon(Icons.check_rounded,
-                            color: c.successText, size: 40),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 8),
-              SlideTransition(
-                position: Tween<Offset>(
-                    begin: const Offset(0, 0.4), end: Offset.zero)
-                    .animate(_amountController),
-                child: FadeTransition(
-                  opacity: _amountController,
-                  child: Text(
-                    '₹${widget.amount}',
-                    style: TextStyle(
-                        fontSize: 36,
-                        fontWeight: FontWeight.w700,
-                        color: c.textPrimary),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 4),
-              FadeTransition(
-                opacity: _subtitleAnim,
-                child: Column(
-                  children: [
-                    Text('Payment Successful',
-                        style: TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                            color: c.successText)),
-                    const SizedBox(height: 4),
-                    Text('To: ${widget.successReceiver}',
-                        style: TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w500,
-                            color: c.textSecondary)),
-                    const SizedBox(height: 16),
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: c.bg,
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: c.border, width: 1),
-                      ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          _detailRow('TIME', widget.timestamp),
-                          const SizedBox(height: 10),
-                          _detailRow('TXN ID', widget.transactionId),
-                          const SizedBox(height: 10),
-                          _detailRow('MODE', widget.mode.toUpperCase()),
-                        ],
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 24),
-              FadeTransition(
-                opacity: _subtitleAnim,
-                child: SizedBox(
-                  width: double.infinity,
-                  child: Material(
-                    color: c.purple,
-                    borderRadius: BorderRadius.circular(14),
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(14),
-                      onTap: widget.onDone,
-                      child: const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 16),
-                        child: Center(
-                          child: Text('Done',
-                              style: TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w600)),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-// ─── Send Screen ───────────────────────────────────────────────────────────
 class SendScreen extends StatefulWidget {
   final String? receiverId;
   final String? receiverName;
@@ -380,188 +76,63 @@ class SendScreen extends StatefulWidget {
 
 class _SendScreenState extends State<SendScreen> {
   final TextEditingController _mobileController = TextEditingController();
-  final TextEditingController _amountController = TextEditingController();
+  final FocusNode _mobileFocus = FocusNode();
+  StreamSubscription<List<ConnectivityResult>>? _connSub;
 
-  Map<String, dynamic>? _selectedUser;
-  bool _searchingUser = false;
-  String? _receiverId;
+  bool _online = true;
+  bool _searching = false;
 
-  // Minimum transfer amount allowed. Keeping this as a named constant
-  // means SendScreen and any other place that validates an amount
-  // (e.g. ContactHistoryScreen, ScannerScreen) can reference the same
-  // value instead of hardcoding "1" in multiple places.
-  static const double kMinTransferAmount = 1.0;
-
-  String _formatTime(DateTime dt) {
-    final hour = dt.hour % 12 == 0 ? 12 : dt.hour % 12;
-    final minute = dt.minute.toString().padLeft(2, '0');
-    final period = dt.hour >= 12 ? 'PM' : 'AM';
-    return '$hour:$minute $period';
-  }
-
-  bool _showSuccess = false;
-  String _successAmount = '';
-  String _successReceiver = '';
-  String? _confirmationQR;
-  String _successTxnId = '';
-  String _successMode = '';
-  DateTime? _successTimestamp;
-  double _balance = 0.0;
-  double _lockedBalance = 0.0;
-  bool _balanceLoading = true;
-
-  double get availableBalance => _balance - _lockedBalance;
-
-  void _safeSetState(VoidCallback fn) {
-    if (mounted) setState(fn);
-  }
+  // Inline field error, and a banner for everything else (P6).
+  String? _fieldError;
+  String? _bannerTitle;
+  String? _bannerBody;
 
   @override
   void initState() {
     super.initState();
-    _loadWallet();
-    if (widget.receiverId != null) {
-      _receiverId = widget.receiverId;
-
-      _selectedUser = {
-        "id": widget.receiverId ?? '',
-        "name": widget.receiverName ?? "Unknown",
-      };
-    } else if (widget.scannedReceiverId != null) {
+    if (widget.scannedReceiverId != null) {
       _mobileController.text = widget.scannedReceiverId!;
     }
-    if (widget.scannedAmount != null) {
-      _amountController.text = widget.scannedAmount!;
-    }
+    _mobileFocus.addListener(() => setState(() {}));
+    Connectivity().checkConnectivity().then((r) {
+      if (mounted) setState(() => _online = r.any((x) => x != ConnectivityResult.none));
+    });
+    _connSub = Connectivity().onConnectivityChanged.listen((r) {
+      if (mounted) setState(() => _online = r.any((x) => x != ConnectivityResult.none));
+    });
   }
 
   @override
   void dispose() {
+    _connSub?.cancel();
     _mobileController.dispose();
-    _amountController.dispose();
+    _mobileFocus.dispose();
     super.dispose();
   }
 
-  Future<void> _loadWallet() async {
-    final auth = context.read<AuthProvider>();
-    try {
-      final response = await ApiService.instance.get("/wallet/");
-      _safeSetState(() {
-        _balance =
-            double.tryParse(response.data['balance']?.toString() ?? '0') ??
-                0.0;
-        _lockedBalance = double.tryParse(
-            response.data['locked_balance']?.toString() ?? '0') ??
-            0.0;
-        _balanceLoading = false;
-      });
-    } on DioException catch (e) {
-      debugPrint("WALLET LOAD OFFLINE (DioException: ${e.type}): $e");
-      final wallet = auth.user?.wallet;
-      _safeSetState(() {
-        _balance = (wallet?.balance ?? 0).toDouble();
-        _lockedBalance = (wallet?.lockedBalance ?? 0).toDouble();
-        _balanceLoading = false;
-      });
-    } catch (e) {
-      debugPrint("WALLET LOAD ERROR (unexpected): $e");
-      final wallet = auth.user?.wallet;
-      _safeSetState(() {
-        _balance = (wallet?.balance ?? 0).toDouble();
-        _lockedBalance = (wallet?.lockedBalance ?? 0).toDouble();
-        _balanceLoading = false;
-      });
-    }
+  void _clearErrors() {
+    _fieldError = null;
+    _bannerTitle = null;
+    _bannerBody = null;
   }
 
-  Future<void> _handleSend() async {
-    final receiverId = _receiverId;
-    final amountText = _amountController.text.trim();
-    if (receiverId == null || amountText.isEmpty) {
-      AppSnack.show(context, 'All fields required', type: AppSnackType.error);
-      return;
-    }
-    final numericAmount = double.tryParse(amountText);
-    if (numericAmount == null || numericAmount <= 0) {
-      AppSnack.show(context, 'Invalid amount', type: AppSnackType.error);
-      return;
-    }
-    if (numericAmount < kMinTransferAmount) {
-      AppSnack.show(
-        context,
-        'Minimum amount is ₹${kMinTransferAmount.toStringAsFixed(0)}',
-        type: AppSnackType.error,
-      );
-      return;
-    }
-    if (numericAmount > availableBalance) {
-      AppSnack.show(context, 'Insufficient balance', type: AppSnackType.error);
-      return;
-    }
-    final auth = context.read<AuthProvider>();
-    final connectivity = await Connectivity().checkConnectivity();
-    final isOnline = connectivity.any((r) => r != ConnectivityResult.none);
+  void _banner(String title, String body) {
+    if (!mounted) return;
+    setState(() {
+      _fieldError = null;
+      _bannerTitle = title;
+      _bannerBody = body;
+    });
+  }
 
-    if (isOnline) {
-      try {
-        final response =
-        await ApiService.instance.post("/wallet/transfer", data: {
-          "receiverId": receiverId,
-          "amount": numericAmount,
-        });
-        if (response.data['success'] == true) {
-          if (mounted) FocusScope.of(context).unfocus();
-          final smsResult = await SmsPaymentService.instance.sendPayment(
-            senderId: auth.user?.wallet?.extra['user_id']?.toString() ??
-                auth.user?.id ??
-                '',
-            receiverId: receiverId,
-            amount: numericAmount,
-          );
-          debugPrint(smsResult.success
-              ? 'SMS SENT: ${smsResult.payload}'
-              : 'SMS FAILED: ${smsResult.message}');
-          _safeSetState(() {
-            _successAmount = numericAmount.toStringAsFixed(2);
-            _successReceiver = response.data['receiverName'] ?? receiverId;
-            _successTxnId =
-                response.data['transactionId']?.toString() ?? '-';
-            _successMode = 'Online';
-            _successTimestamp = response.data['createdAt'] != null
-                ? DateTime.parse(response.data['createdAt']).toLocal()
-                : DateTime.now();
-            _showSuccess = true;
-          });
-          await auth.fetchWallet();
-          await _loadWallet();
-        } else {
-          if (mounted) {
-            AppSnack.show(
-              context,
-              response.data['message'] ?? 'Transfer failed',
-              type: AppSnackType.error,
-            );
-          }
-        }
-      } on DioException catch (e) {
-        debugPrint("ONLINE SEND DioException (${e.type}): $e");
-        if (mounted) {
-          AppSnack.show(
-            context,
-            'Connection lost. Saving as offline transaction...',
-            type: AppSnackType.info,
-          );
-        }
-        await _doOfflineSend(auth, receiverId, numericAmount);
-      } catch (e) {
-        debugPrint("ONLINE SEND ERROR (unexpected): $e");
-        if (mounted) {
-          AppSnack.show(context, 'Transfer failed. Try again.', type: AppSnackType.error);
-        }
-      }
-    } else {
-      await _doOfflineSend(auth, receiverId, numericAmount);
-    }
+  String _resolveUserId(AuthProvider auth) {
+    final user = auth.user;
+    if (user == null) return '';
+    final walletUserId = user.wallet?.extra['user_id'];
+    if (walletUserId != null) return walletUserId.toString();
+    final userIdExtra = user.extra['user_id'];
+    if (userIdExtra != null) return userIdExtra.toString();
+    return user.id;
   }
 
   Future<void> _openContactProfile({
@@ -572,70 +143,52 @@ class _SendScreenState extends State<SendScreen> {
     final paid = await Navigator.push<bool>(
       context,
       MaterialPageRoute(
-        builder: (_) => ContactHistoryScreen(
-          contactId: userId,
-          contactName: userName,
-          contactPhone: userPhone,
-          popOnPaymentSuccess: true,
+        builder: (_) => PaymentSheetScreen(
+          receiverId: userId,
+          receiverName: userName,
+          receiverPhone: userPhone,
+          // popOnPaymentSuccess: true,
         ),
       ),
     );
-
-    if (paid == true && mounted) {
-      Navigator.pop(context, true);
-    }
+    if (paid == true && mounted) Navigator.pop(context, true);
   }
-
-  String _resolveUserId(AuthProvider auth) {
-    final user = auth.user;
-
-    if (user == null) return '';
-
-    final walletUserId = user.wallet?.extra['user_id'];
-    if (walletUserId != null) {
-      return walletUserId.toString();
-    }
-
-    final userIdExtra = user.extra['user_id'];
-    if (userIdExtra != null) {
-      return userIdExtra.toString();
-    }
-
-    return user.id;
-  }
-
 
   Future<void> _findUserByMobile() async {
-    final input = _mobileController.text.trim();
+    if (_searching) return;
+    FocusScope.of(context).unfocus();
 
+    final input = _mobileController.text.trim();
     final auth = context.read<AuthProvider>();
     final ownerUserId = _resolveUserId(auth);
 
     if (ownerUserId.isEmpty) {
-      AppSnack.show(
-        context,
-        'User session not found. Please login again.',
-        type: AppSnackType.error,
-      );
+      _banner('We couldn’t find your session.',
+          'No money has moved. Log in again to continue.');
       return;
     }
-
     if (input.isEmpty) {
-      AppSnack.show(context, 'Enter mobile number', type: AppSnackType.error);
+      setState(() {
+        _clearErrors();
+        _fieldError = _online
+            ? 'Enter their mobile number.'
+            : 'Enter a saved mobile number or a wallet ID.';
+      });
       return;
     }
 
     final connectivity = await Connectivity().checkConnectivity();
-    final isOnline =
-    connectivity.any((r) => r != ConnectivityResult.none);
+    final isOnline = connectivity.any((r) => r != ConnectivityResult.none);
 
-    setState(() => _searchingUser = true);
+    setState(() {
+      _searching = true;
+      _clearErrors();
+    });
 
     try {
       if (isOnline) {
-        final response = await ApiService.instance.get(
-          '/auth/users/by-phone/$input',
-        );
+        final response =
+        await ApiService.instance.get('/auth/users/by-phone/$input');
 
         final user = Map<String, dynamic>.from(response.data);
         final userId = user['id']?.toString() ?? '';
@@ -651,14 +204,11 @@ class _SendScreenState extends State<SendScreen> {
 
         if (!mounted) return;
         await _openContactProfile(
-          userId: userId,
-          userName: userName,
-          userPhone: userPhone,
-        );
+            userId: userId, userName: userName, userPhone: userPhone);
         return;
       }
 
-      // Offline: look up previously saved contact by phone.
+      // Offline: look up a previously saved contact by phone.
       final cached = await ContactCacheService.instance.findByPhone(
         ownerUserId: ownerUserId,
         phone: input,
@@ -667,28 +217,20 @@ class _SendScreenState extends State<SendScreen> {
         if (!mounted) return;
         await _openContactProfile(
           userId: cached['userId']!,
-          userName: cached['name']?.isNotEmpty == true
-              ? cached['name']!
-              : 'Contact',
-          userPhone: cached['phone']?.isNotEmpty == true
-              ? cached['phone']!
-              : input,
+          userName:
+          cached['name']?.isNotEmpty == true ? cached['name']! : 'Contact',
+          userPhone:
+          cached['phone']?.isNotEmpty == true ? cached['phone']! : input,
         );
         return;
       }
 
-      // Legacy offline path: input is the receiver wallet / user ID directly.
+      // Legacy offline path: input is the receiver's wallet / user ID.
       final digitsOnly = input.replaceAll(RegExp(r'\D'), '');
       final looksLikePhone = digitsOnly.length >= 10 && digitsOnly.length <= 13;
       if (looksLikePhone) {
-        if (mounted) {
-          AppSnack.show(
-            context,
-            'Contact not saved offline. Connect once while online, '
-                'or enter the receiver wallet ID.',
-            type: AppSnackType.error,
-          );
-        }
+        _banner('That contact isn’t saved on this phone.',
+            'No money has moved. Connect once while online to save them, or enter their wallet ID instead.');
         return;
       }
 
@@ -698,449 +240,334 @@ class _SendScreenState extends State<SendScreen> {
         userName: 'Offline Receiver',
         userPhone: '',
       );
-
-      if (mounted) {
-        AppSnack.show(
-          context,
-          'Offline mode: using wallet ID as receiver.',
-          type: AppSnackType.info,
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        AppSnack.show(context, 'User not found', type: AppSnackType.error);
-      }
-    } finally {
-      if (mounted) {
-        setState(() => _searchingUser = false);
-      }
-    }
-  }
-
-  Future<void> _doOfflineSend(
-      AuthProvider auth, String receiverId, double numericAmount) async {
-    try {
-      final walletEngine = WalletEngine(auth);
-      final txEngine = TransactionEngine(auth, walletEngine);
-      final senderId = auth.user?.wallet?.extra['user_id']?.toString() ??
-          auth.user?.id ??
-          '';
-      if (senderId.isEmpty) {
-        if (mounted) {
-          AppSnack.show(
-            context,
-            'User not found. Please login again.',
-            type: AppSnackType.error,
-          );
-        }
-        return;
-      }
-      final result = await txEngine.createOfflineTransaction(
-        senderId: senderId,
-        receiverId: receiverId,
-        amount: numericAmount,
-        senderName: auth.user?.name,
-      );
-      if (result['success'] == true) {
-        if (mounted) FocusScope.of(context).unfocus();
-        await _loadWallet();
-        _safeSetState(() {
-          _successAmount = numericAmount.toStringAsFixed(2);
-          _successReceiver = receiverId;
-          _successTxnId = result['transactionId']?.toString() ??
-              result['id']?.toString() ??
-              '-';
-          _successMode = 'Offline';
-          _successTimestamp = DateTime.now();
-          _showSuccess = true;
+    } on DioException catch (e) {
+      debugPrint('FIND USER DioException (${e.type}): $e');
+      if (!mounted) return;
+      final status = e.response?.statusCode ?? 0;
+      if (status == 404) {
+        setState(() {
+          _clearErrors();
+          _fieldError =
+          'We couldn’t find anyone with that number. No money has moved. Check the number and try again.';
         });
+      } else if (e.type == DioExceptionType.connectionError ||
+          e.type == DioExceptionType.connectionTimeout) {
+        _banner('We couldn’t reach ZeroBars.',
+            'No money has moved. Check your connection and try again, or use a saved contact.');
       } else {
-        if (mounted) {
-          AppSnack.show(
-            context,
-            result['message'] ?? 'Offline transaction failed',
-            type: AppSnackType.error,
-          );
-        }
+        _banner('Something went wrong.',
+            'No money has moved. Try again in a moment.');
       }
     } catch (e) {
-      debugPrint("OFFLINE SEND ERROR: $e");
-      if (mounted) {
-        AppSnack.show(context, 'Something went wrong', type: AppSnackType.error);
-      }
+      debugPrint('FIND USER ERROR: $e');
+      _banner('Something went wrong.',
+          'No money has moved. Try again in a moment.');
+    } finally {
+      if (mounted) setState(() => _searching = false);
     }
   }
 
-  Widget _buildField({
-    required AppColors c,
-    required String label,
-    required String hint,
-    required TextEditingController controller,
-    required IconData prefixIcon,
-    TextInputType keyboardType = TextInputType.text,
-    bool autocorrect = true,
-  }) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(label,
-            style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: c.textSecondary)),
-        const SizedBox(height: 8),
-        Container(
-          decoration: BoxDecoration(
-            color: c.surface,
-            borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: c.border, width: 1),
-          ),
-          child: Row(
+  // ── Build ──────────────────────────────────────────────────────────────────
+
+  @override
+  Widget build(BuildContext context) {
+    final z = _Zb(context.watch<ThemeProvider>().isDark);
+
+    return Scaffold(
+      backgroundColor: z.canvas,
+      resizeToAvoidBottomInset: true,
+      body: SafeArea(
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => FocusScope.of(context).unfocus(),
+          child: Column(
             children: [
-              Container(
-                width: 48,
-                height: 52,
-                decoration: BoxDecoration(
-                  color: c.purpleLight,
-                  borderRadius: const BorderRadius.only(
-                    topLeft: Radius.circular(11),
-                    bottomLeft: Radius.circular(11),
+              _header(z),
+              Expanded(
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'Who are you paying?',
+                        style: _ts(28, FontWeight.w600, z.textPrimary,
+                            h: 32, ls: -0.56),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        _online
+                            ? 'Enter their mobile number. You’ll choose the amount next.'
+                            : 'Enter a saved mobile number or their wallet ID. You’ll choose the amount next.',
+                        style:
+                        _ts(15, FontWeight.w400, z.textSecondary, h: 22),
+                      ),
+                      const SizedBox(height: 24),
+                      _field(z),
+                      if (!_online) ...[
+                        const SizedBox(height: 16),
+                        _offlineBand(z),
+                      ],
+                      if (_bannerTitle != null) ...[
+                        const SizedBox(height: 16),
+                        _errorBanner(z),
+                      ],
+                    ],
                   ),
                 ),
-                child: Icon(prefixIcon, color: c.purple, size: 20),
               ),
-              Expanded(
-                child: TextField(
-                  controller: controller,
-                  keyboardType: keyboardType,
-                  autocorrect: autocorrect,
-                  style: TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.w500,
-                      color: c.textPrimary),
-                  decoration: InputDecoration(
-                    hintText: hint,
-                    hintStyle: TextStyle(
-                        color: c.textSecondary, fontSize: 14),
-                    border: InputBorder.none,
-                    contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 14, vertical: 15),
-                  ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    _button(
+                      z,
+                      label: _searching ? 'Searching' : 'Continue',
+                      primary: true,
+                      loading: _searching,
+                      onPressed: _searching ? null : _findUserByMobile,
+                    ),
+                    const SizedBox(height: 8),
+                    _button(
+                      z,
+                      label: 'Scan QR',
+                      primary: false,
+                      onPressed: _searching
+                          ? null
+                          : () => Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                            builder: (_) => const ScannerScreen()),
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ],
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _header(_Zb z) {
+    final off = !_online;
+    final pillColor = off ? z.offline : z.textPrimary;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(8, 8, 20, 8),
+      child: Row(
+        children: [
+          IconButton(
+            tooltip: 'Back',
+            icon: Icon(Icons.arrow_back_ios_new_rounded,
+                size: 18, color: z.textPrimary),
+            onPressed: () async {
+              await context.read<AuthProvider>().fetchWallet();
+              if (mounted) Navigator.pop(context, true);
+            },
+          ),
+          Expanded(
+            child: Text('Send money',
+                style: _ts(20, FontWeight.w600, z.textPrimary,
+                    h: 26, ls: -0.2)),
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: off ? z.offlineBg : z.surface,
+              borderRadius: BorderRadius.circular(999),
+              border: off ? null : Border.all(color: z.hairline),
+            ),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(
+                  off
+                      ? Icons.signal_cellular_0_bar_rounded
+                      : Icons.signal_cellular_alt_rounded,
+                  size: 16,
+                  color: pillColor),
+              const SizedBox(width: 6),
+              Text(off ? 'Offline' : 'Online',
+                  style: _ts(13, FontWeight.w500, pillColor, h: 16)),
+            ]),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // 56px field, label always visible, error says what to change.
+  Widget _field(_Zb z) {
+    final hasError = _fieldError != null;
+    final borderColor = hasError
+        ? z.failed
+        : (_mobileFocus.hasFocus ? z.textPrimary : z.strong);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(_online ? 'Mobile number' : 'Mobile number or wallet ID',
+            style: _ts(13, FontWeight.w500, z.textSecondary, h: 16)),
+        const SizedBox(height: 6),
+        SizedBox(
+          height: 56,
+          child: TextField(
+            controller: _mobileController,
+            focusNode: _mobileFocus,
+            keyboardType: _online ? TextInputType.phone : TextInputType.text,
+            autocorrect: false,
+            enableSuggestions: false,
+            textInputAction: TextInputAction.go,
+            onSubmitted: (_) => _findUserByMobile(),
+            onChanged: (_) {
+              if (_fieldError != null || _bannerTitle != null) {
+                setState(_clearErrors);
+              }
+            },
+            cursorColor: z.textPrimary,
+            style: _ts(17, FontWeight.w400, z.textPrimary, h: 24),
+            decoration: InputDecoration(
+              filled: true,
+              fillColor: z.surface,
+              contentPadding:
+              const EdgeInsets.symmetric(horizontal: 16, vertical: 16),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide(color: borderColor),
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+                borderSide: BorderSide(color: borderColor, width: 1.5),
+              ),
+            ),
+          ),
+        ),
+        if (hasError) ...[
+          const SizedBox(height: 8),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(Icons.close_rounded, size: 16, color: z.failed),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(_fieldError!,
+                    style: _ts(13, FontWeight.w400, z.failed, h: 18)),
+              ),
+            ],
+          ),
+        ],
       ],
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final theme = context.watch<ThemeProvider>();
-    final c = AppColors(isDark: theme.isDark);
-    final keyboardOpen = MediaQuery.of(context).viewInsets.bottom > 0;
+  // Offline is a calm mode, not an error.
+  Widget _offlineBand(_Zb z) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: z.offlineBg,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.signal_cellular_0_bar_rounded,
+              size: 20, color: z.offline),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text.rich(TextSpan(children: [
+              TextSpan(
+                  text: 'You’re offline. Payments still work. ',
+                  style: _ts(15, FontWeight.w600, z.textPrimary, h: 22)),
+              TextSpan(
+                  text:
+                  'They’re saved on your phone and sent when you reconnect.',
+                  style: _ts(15, FontWeight.w400, z.textSecondary, h: 22)),
+            ])),
+          ),
+        ],
+      ),
+    );
+  }
 
-    return Scaffold(
-      backgroundColor: c.bg,
-      resizeToAvoidBottomInset: true,
-      body: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => FocusScope.of(context).unfocus(),
-        child: Stack(
-          children: [
-            Column(
+  Widget _errorBanner(_Zb z) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: z.failedBg,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(Icons.error_rounded, size: 20, color: z.failed),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Text.rich(TextSpan(children: [
+              TextSpan(
+                  text: '${_bannerTitle ?? ''} ',
+                  style: _ts(15, FontWeight.w600, z.failed, h: 22)),
+              TextSpan(
+                  text: _bannerBody ?? '',
+                  style: _ts(15, FontWeight.w400, z.textSecondary, h: 22)),
+            ])),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // 52 high, radius 12. No volt here: this step doesn't move money.
+  Widget _button(
+      _Zb z, {
+        required String label,
+        required bool primary,
+        VoidCallback? onPressed,
+        bool loading = false,
+      }) {
+    final enabled = onPressed != null;
+    final Color? bg = primary ? (enabled || loading ? z.actionPrimary : z.sunken) : null;
+    final Color fg = primary
+        ? (enabled || loading ? _Zb.ink : z.textMuted)
+        : (enabled ? z.textPrimary : z.textMuted);
+
+    return Semantics(
+      button: true,
+      enabled: enabled,
+      label: label,
+      child: Material(
+        color: bg ?? Colors.transparent,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          onTap: enabled ? onPressed : null,
+          borderRadius: BorderRadius.circular(12),
+          child: Container(
+            width: double.infinity,
+            height: 52,
+            decoration: primary
+                ? null
+                : BoxDecoration(
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                  color: enabled ? z.actionPrimary : z.hairline),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                // ── Header ───────────────────────────────────────────
-                SafeArea(
-                  bottom: false,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(20, 12, 20, 12),
-                    child: Row(
-                      children: [
-                        GestureDetector(
-                          onTap: () async {
-                            await context.read<AuthProvider>().fetchWallet();
-                            if (mounted) Navigator.pop(context, true);
-                          },
-                          child: Container(
-                            width: 40,
-                            height: 40,
-                            decoration: BoxDecoration(
-                              color: c.surface,
-                              borderRadius: BorderRadius.circular(12),
-                              border:
-                              Border.all(color: c.border, width: 1),
-                            ),
-                            child: Icon(
-                                Icons.arrow_back_ios_new_rounded,
-                                size: 16,
-                                color: c.textPrimary),
-                          ),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text('Send Money',
-                                  style: TextStyle(
-                                      fontSize: 18,
-                                      fontWeight: FontWeight.w700,
-                                      color: c.textPrimary)),
-                              Text('Transfer funds instantly',
-                                  style: TextStyle(
-                                      fontSize: 12,
-                                      color: c.textSecondary)),
-                            ],
-                          ),
-                        ),
-                        GestureDetector(
-                          onTap: () => Navigator.push(
-                              context,
-                              MaterialPageRoute(
-                                  builder: (_) => const ScannerScreen())),
-                          child: Container(
-                            width: 40,
-                            height: 40,
-                            decoration: BoxDecoration(
-                              color: c.purpleLight,
-                              borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Icon(Icons.qr_code_scanner_rounded,
-                                size: 20, color: c.purple),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-
-                // ── Scrollable content ──────────────────────────────
-                Expanded(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                    child: Column(
-                      children: [
-                        // Balance car
-
-                        const SizedBox(height: 20),
-
-                        // Form card
-                        Container(
-                          padding: const EdgeInsets.all(20),
-                          decoration: BoxDecoration(
-                            color: c.surface,
-                            borderRadius: BorderRadius.circular(20),
-                            border:
-                            Border.all(color: c.border, width: 1),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              _buildField(
-                                c: c,
-                                label: 'Mobile Number',
-                                hint: 'Enter mobile number',
-                                controller: _mobileController,
-                                prefixIcon: Icons.phone_outlined,
-                                keyboardType: TextInputType.phone,
-                              ),
-                            ],
-                          ),
-                        ),
-
-                        const SizedBox(height: 14),
-
-                        // Offline banner
-                        Container(
-                          padding: const EdgeInsets.all(14),
-                          decoration: BoxDecoration(
-                            color: c.amberLight,
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(
-                                color: c.amber.withOpacity(0.3),
-                                width: 1),
-                          ),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Icon(Icons.info_outline_rounded,
-                                  color: c.amber, size: 18),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Text(
-                                  'If you\'re offline, the transaction will be saved locally and synced when internet is restored.',
-                                  style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w500,
-                                      color: c.amber,
-                                      height: 1.5),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 8),
-                      ],
-                    ),
-                  ),
-                ),
-
-                // ── Pinned Go button ──────────────────────────────
-                Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    16,
-                    8,
-                    16,
-                    keyboardOpen ? 12 : 24,
-                  ),
-                  child: SizedBox(
-                    width: double.infinity,
-                    height: 56,
-                    child: Material(
-                      color: c.purple,
-                      borderRadius: BorderRadius.circular(16),
-                      child: InkWell(
-                        borderRadius: BorderRadius.circular(16),
-                        onTap: _findUserByMobile, // changed here
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            _searchingUser
-                                ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                                color: Colors.white,
-                              ),
-                            )
-                                : const Icon(
-                              Icons.arrow_forward,
-                              color: Colors.white,
-                              size: 20,
-                            ),
-                            const SizedBox(width: 10),
-                            Text(
-                              _searchingUser ? 'Searching...' : 'Go',
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 16,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
+                if (loading) ...[
+                  SizedBox(
+                      width: 18,
+                      height: 18,
+                      child:
+                      CircularProgressIndicator(strokeWidth: 2, color: fg)),
+                  const SizedBox(width: 10),
+                ],
+                Text(label, style: _ts(17, FontWeight.w600, fg, h: 22)),
               ],
             ),
-
-            // ── Success Modal ─────────────────────────────────────────
-            if (_showSuccess)
-              MediaQuery(
-                data: MediaQuery.of(context)
-                    .copyWith(viewInsets: EdgeInsets.zero),
-                child: Container(
-                  color: Colors.black.withOpacity(0.6),
-                  child: Center(
-                    child: SuccessModal(
-                      visible: _showSuccess,
-                      amount: _successAmount,
-                      successReceiver: _successReceiver,
-                      transactionId: _successTxnId,
-                      mode: _successMode,
-                      timestamp: _successTimestamp != null
-                          ? _formatTime(_successTimestamp!)
-                          : '-',
-                      onDone: () async {
-                        setState(() => _showSuccess = false);
-
-                        // update provider first
-                        await context.read<AuthProvider>().fetchWallet();
-
-                        if (mounted) {
-                          Navigator.pop(context, true);
-                        }
-                      },
-                      c: c,
-                    ),
-                  ),
-                ),
-              ),
-
-            // ── Offline QR Modal ──────────────────────────────────────
-            if (_confirmationQR != null)
-              Container(
-                color: Colors.black.withOpacity(0.6),
-                child: Center(
-                  child: Container(
-                    width: MediaQuery.of(context).size.width * 0.85,
-                    padding: const EdgeInsets.all(28),
-                    decoration: BoxDecoration(
-                      color: c.surface,
-                      borderRadius: BorderRadius.circular(24),
-                      border: Border.all(color: c.border, width: 1),
-                      boxShadow: [
-                        BoxShadow(
-                            color: Colors.black.withOpacity(0.2),
-                            blurRadius: 24,
-                            offset: const Offset(0, 8)),
-                      ],
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text('Payment Sent',
-                            style: TextStyle(
-                                fontSize: 20,
-                                fontWeight: FontWeight.w700,
-                                color: c.textPrimary)),
-                        const SizedBox(height: 4),
-                        Text('Ask vendor to scan this QR',
-                            style: TextStyle(
-                                fontSize: 13, color: c.textSecondary)),
-                        const SizedBox(height: 20),
-                        Text('₹${_amountController.text}',
-                            style: TextStyle(
-                                fontSize: 32,
-                                fontWeight: FontWeight.w700,
-                                color: c.teal)),
-                        const SizedBox(height: 24),
-                        SizedBox(
-                          width: double.infinity,
-                          child: Material(
-                            color: c.purple,
-                            borderRadius: BorderRadius.circular(14),
-                            child: InkWell(
-                              borderRadius: BorderRadius.circular(14),
-                              onTap: () {
-                                setState(() => _confirmationQR = null);
-                                Navigator.pop(context);
-                              },
-                              child: const Padding(
-                                padding:
-                                EdgeInsets.symmetric(vertical: 14),
-                                child: Center(
-                                  child: Text('Done',
-                                      style: TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 15,
-                                          fontWeight: FontWeight.w600)),
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-          ],
+          ),
         ),
       ),
     );

@@ -1,14 +1,12 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
-import 'package:provider/provider.dart';
-import '../providers/theme_provider.dart';
-import '../app_colors.dart';
 import '../services/app_lock_service.dart';
+import '../theme/zb_tokens.dart';
 import '../widgets/forgot_pin_flow.dart';
+import '../widgets/zb_pin_pad.dart';
 
 const _pinLength = 6;
 
-/// ZeroBars payment PIN gate — reuses the same PIN / biometric the user set
+/// ZeroBars payment PIN gate: reuses the same PIN / biometric the user set
 /// during app onboarding. Returns `true` when verified, `false` on cancel.
 class PaymentPinScreen extends StatefulWidget {
   final String title;
@@ -17,10 +15,10 @@ class PaymentPinScreen extends StatefulWidget {
   const PaymentPinScreen({
     super.key,
     this.title = 'Enter ZeroBars PIN',
-    this.subtitle = 'Confirm your payment with your 6-digit PIN',
+    this.subtitle = 'Confirm your payment with your 6-digit PIN.',
   });
 
-  /// Shows the PIN sheet and returns whether verification succeeded.
+  /// Shows the PIN screen and returns whether verification succeeded.
   static Future<bool> confirm(BuildContext context) async {
     final result = await Navigator.push<bool>(
       context,
@@ -36,60 +34,55 @@ class PaymentPinScreen extends StatefulWidget {
   State<PaymentPinScreen> createState() => _PaymentPinScreenState();
 }
 
-class _PaymentPinScreenState extends State<PaymentPinScreen>
-    with SingleTickerProviderStateMixin {
+class _PaymentPinScreenState extends State<PaymentPinScreen> {
   String _input = '';
   String? _error;
   bool _bioAvailable = false;
   bool _checking = false;
 
-  late AnimationController _shakeController;
-  late Animation<double> _shakeAnimation;
+  /// Set once the screen has popped with a result. Stops a late biometric
+  /// result and a PIN result from both popping (the second pop would close
+  /// the screen underneath this one).
+  bool _finished = false;
 
   @override
   void initState() {
     super.initState();
-    _shakeController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 400),
-    );
-    _shakeAnimation = TweenSequence<double>([
-      TweenSequenceItem(tween: Tween(begin: 0, end: -12), weight: 1),
-      TweenSequenceItem(tween: Tween(begin: -12, end: 12), weight: 2),
-      TweenSequenceItem(tween: Tween(begin: 12, end: -8), weight: 2),
-      TweenSequenceItem(tween: Tween(begin: -8, end: 8), weight: 2),
-      TweenSequenceItem(tween: Tween(begin: 8, end: 0), weight: 1),
-    ]).animate(CurvedAnimation(
-      parent: _shakeController,
-      curve: Curves.easeInOut,
-    ));
     WidgetsBinding.instance.addPostFrameCallback((_) => _checkBiometrics());
   }
 
-  @override
-  void dispose() {
-    _shakeController.dispose();
-    super.dispose();
+  void _finish(bool ok) {
+    if (_finished || !mounted) return;
+    _finished = true;
+    Navigator.pop(context, ok);
   }
 
+  // ── Biometrics ────────────────────────────────────────────────────────────
+
   Future<void> _checkBiometrics() async {
-    final enabled = await AppLockService.instance.isBiometricEnabled();
-    final canUse = await AppLockService.instance.canUseBiometrics();
-    if (!mounted) return;
-    if (enabled && canUse) {
-      setState(() => _bioAvailable = true);
-      _tryBiometric();
-    }
+    try {
+      final enabled = await AppLockService.instance.isBiometricEnabled();
+      final canUse = await AppLockService.instance.canUseBiometrics();
+      if (!mounted) return;
+      if (enabled && canUse) {
+        setState(() => _bioAvailable = true);
+        _tryBiometric();
+      }
+    } catch (_) {/* the PIN keypad is always available */}
   }
 
   Future<void> _tryBiometric() async {
-    final ok = await AppLockService.instance.authenticateWithBiometrics();
-    if (ok && mounted) Navigator.pop(context, true);
+    if (_checking || _finished) return;
+    try {
+      final ok = await AppLockService.instance.authenticateWithBiometrics();
+      if (ok) _finish(true);
+    } catch (_) {/* cancelled or failed: stay on the PIN keypad */}
   }
 
+  // ── PIN input ─────────────────────────────────────────────────────────────
+
   void _onDigit(String d) {
-    if (_input.length >= _pinLength || _checking) return;
-    HapticFeedback.lightImpact();
+    if (_input.length >= _pinLength || _checking || _finished) return;
     setState(() {
       _input += d;
       _error = null;
@@ -101,328 +94,128 @@ class _PaymentPinScreenState extends State<PaymentPinScreen>
 
   void _onBackspace() {
     if (_input.isEmpty || _checking) return;
-    HapticFeedback.lightImpact();
-    setState(() => _input = _input.substring(0, _input.length - 1));
+    setState(() {
+      _input = _input.substring(0, _input.length - 1);
+      _error = null;
+    });
   }
 
   void _onClear() {
-    if (_checking) return;
-    HapticFeedback.mediumImpact();
-    setState(() => _input = '');
+    if (_input.isEmpty || _checking) return;
+    setState(() {
+      _input = '';
+      _error = null;
+    });
   }
 
   Future<void> _submit() async {
+    if (!mounted || _checking || _finished || _input.length != _pinLength) return;
     setState(() => _checking = true);
-    final ok = await AppLockService.instance.verifyPin(_input);
+
+    bool ok;
+    try {
+      ok = await AppLockService.instance.verifyPin(_input);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _error = 'We couldn’t check your PIN. No payment has been sent. Try again.';
+        _input = '';
+        _checking = false;
+      });
+      return;
+    }
     if (!mounted) return;
 
     if (ok) {
-      HapticFeedback.heavyImpact();
-      Navigator.pop(context, true);
+      _finish(true);
     } else {
-      HapticFeedback.vibrate();
-      _shakeController.forward(from: 0);
       setState(() {
-        _error = 'Incorrect PIN. Try again.';
+        _error = 'That PIN isn’t right. No payment has been sent. Try again.';
         _input = '';
         _checking = false;
       });
     }
   }
 
+  // ── Build ─────────────────────────────────────────────────────────────────
+
   @override
   Widget build(BuildContext context) {
-    final theme = context.watch<ThemeProvider>();
-    final c = AppColors(isDark: theme.isDark);
+    final c = ZbColors.of(context);
 
     return Scaffold(
-      backgroundColor: c.bg,
-      appBar: AppBar(
-        backgroundColor: c.bg,
-        elevation: 0,
-        leading: IconButton(
-          icon: Icon(Icons.close_rounded, color: c.textPrimary),
-          onPressed: () => Navigator.pop(context, false),
-        ),
-      ),
+      backgroundColor: c.canvas,
       body: SafeArea(
-        child: Column(
-          children: [
-            const Spacer(flex: 2),
-            Container(
-              width: 72,
-              height: 72,
-              decoration: BoxDecoration(
-                color: c.purpleLight,
-                shape: BoxShape.circle,
-              ),
-              child: Icon(Icons.lock_rounded, size: 32, color: c.purple),
-            ),
-            const SizedBox(height: 20),
-            Text(
-              widget.title,
-              style: TextStyle(
-                fontSize: 22,
-                fontWeight: FontWeight.w700,
-                color: c.textPrimary,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              widget.subtitle,
-              style: TextStyle(fontSize: 13, color: c.textSecondary),
-              textAlign: TextAlign.center,
-            ),
-            const Spacer(),
-            AnimatedBuilder(
-              animation: _shakeAnimation,
-              builder: (context, child) => Transform.translate(
-                offset: Offset(_shakeAnimation.value, 0),
-                child: child,
-              ),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: List.generate(_pinLength, (i) {
-                  final filled = i < _input.length;
-                  return AnimatedContainer(
-                    duration: const Duration(milliseconds: 150),
-                    margin: const EdgeInsets.symmetric(horizontal: 10),
-                    width: filled ? 18 : 16,
-                    height: filled ? 18 : 16,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: filled ? c.purple : Colors.transparent,
-                      border: Border.all(
-                        color: filled ? c.purple : c.border,
-                        width: 2,
-                      ),
-                    ),
-                  );
-                }),
-              ),
-            ),
-            const SizedBox(height: 20),
-            AnimatedOpacity(
-              opacity: _error != null ? 1 : 0,
-              duration: const Duration(milliseconds: 200),
-              child: Container(
-                margin: const EdgeInsets.symmetric(horizontal: 40),
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                decoration: BoxDecoration(
-                  color: c.dangerBg,
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
+        child: LayoutBuilder(
+          builder: (context, box) => SingleChildScrollView(
+            padding: const EdgeInsets.symmetric(horizontal: ZbSpace.gutter),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: box.maxHeight),
+              child: IntrinsicHeight(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    Icon(Icons.error_outline_rounded,
-                        size: 14, color: c.dangerText),
-                    const SizedBox(width: 6),
-                    Flexible(
-                      child: Text(
-                        _error ?? '',
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w500,
-                          color: c.dangerText,
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Transform.translate(
+                        offset: const Offset(-ZbSpace.s12, 0),
+                        child: Padding(
+                          padding: const EdgeInsets.only(top: ZbSpace.s8),
+                          child: IconButton(
+                            tooltip: 'Cancel',
+                            constraints: const BoxConstraints(
+                                minWidth: ZbSpace.touch, minHeight: ZbSpace.touch),
+                            icon: Icon(Icons.close_rounded,
+                                size: 24, color: c.textPrimary),
+                            onPressed: () => _finish(false),
+                          ),
                         ),
                       ),
                     ),
+                    const SizedBox(height: ZbSpace.s16),
+                    Semantics(
+                      header: true,
+                      child: Text(widget.title, style: ZbType.titleL(c.textPrimary)),
+                    ),
+                    const SizedBox(height: ZbSpace.s12),
+                    Text(widget.subtitle, style: ZbType.bodyL(c.textSecondary)),
+                    const SizedBox(height: ZbSpace.s32),
+                    ZbPinDots(filled: _input.length, length: _pinLength),
+                    const SizedBox(height: ZbSpace.s16),
+                    ZbPinStatus(
+                      error: _error,
+                      busyLabel: _checking ? 'Checking…' : null,
+                    ),
+                    const Spacer(),
+                    ZbPinKeypad(
+                      onDigit: _onDigit,
+                      onBackspace: _onBackspace,
+                      onClear: _onClear,
+                      onBio: _bioAvailable ? _tryBiometric : null,
+                    ),
+                    const SizedBox(height: ZbSpace.s8),
+                    Center(
+                      child: TextButton(
+                        onPressed: _checking
+                            ? null
+                            : () => showForgotPinFlow(context, popToRoot: true),
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(ZbSpace.touch, ZbSpace.touch),
+                          foregroundColor: c.textPrimary,
+                          disabledForegroundColor: c.textMuted,
+                          textStyle: ZbType.titleS(c.textPrimary)
+                              .copyWith(decoration: TextDecoration.underline),
+                        ),
+                        child: const Text('Forgot PIN?'),
+                      ),
+                    ),
+                    const SizedBox(height: ZbSpace.s16),
                   ],
                 ),
               ),
             ),
-            const Spacer(),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(32, 0, 32, 16),
-              child: Column(
-                children: [
-                  for (final row in [
-                    ['1', '2', '3'],
-                    ['4', '5', '6'],
-                    ['7', '8', '9'],
-                  ])
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 14),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: row
-                            .map((d) => _DigitKey(
-                                  digit: d,
-                                  onTap: () => _onDigit(d),
-                                  c: c,
-                                ))
-                            .toList(),
-                      ),
-                    ),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      _bioAvailable
-                          ? _IconKey(
-                              icon: Icons.fingerprint,
-                              onTap: _tryBiometric,
-                              c: c,
-                              color: c.purple,
-                            )
-                          : const SizedBox(width: 80, height: 72),
-                      _DigitKey(digit: '0', onTap: () => _onDigit('0'), c: c),
-                      _IconKey(
-                        icon: Icons.backspace_outlined,
-                        onTap: _onBackspace,
-                        onLongPress: _onClear,
-                        c: c,
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-            AnimatedOpacity(
-              opacity: _checking ? 1 : 0,
-              duration: const Duration(milliseconds: 200),
-              child: Padding(
-                padding: const EdgeInsets.only(bottom: 16),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    SizedBox(
-                      width: 14,
-                      height: 14,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: c.purple,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      'Verifying…',
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w500,
-                        color: c.textSecondary,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            TextButton(
-              onPressed:
-                  _checking ? null : () => showForgotPinFlow(context, popToRoot: true),
-              child: Text(
-                'Forgot PIN?',
-                style: TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: c.purple),
-              ),
-            ),
-            const SizedBox(height: 8),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _DigitKey extends StatelessWidget {
-  final String digit;
-  final VoidCallback onTap;
-  final AppColors c;
-  const _DigitKey({required this.digit, required this.onTap, required this.c});
-
-  @override
-  Widget build(BuildContext context) => _KeyBase(
-        onTap: onTap,
-        c: c,
-        child: Text(
-          digit,
-          style: TextStyle(
-            fontSize: 24,
-            fontWeight: FontWeight.w600,
-            color: c.textPrimary,
           ),
         ),
-      );
-}
-
-class _IconKey extends StatelessWidget {
-  final IconData icon;
-  final VoidCallback onTap;
-  final VoidCallback? onLongPress;
-  final AppColors c;
-  final Color? color;
-  const _IconKey({
-    required this.icon,
-    required this.onTap,
-    required this.c,
-    this.onLongPress,
-    this.color,
-  });
-
-  @override
-  Widget build(BuildContext context) => _KeyBase(
-        onTap: onTap,
-        onLongPress: onLongPress,
-        c: c,
-        transparent: true,
-        child: Icon(icon, size: 26, color: color ?? c.textPrimary),
-      );
-}
-
-class _KeyBase extends StatefulWidget {
-  final Widget child;
-  final VoidCallback onTap;
-  final VoidCallback? onLongPress;
-  final AppColors c;
-  final bool transparent;
-  const _KeyBase({
-    required this.child,
-    required this.onTap,
-    required this.c,
-    this.onLongPress,
-    this.transparent = false,
-  });
-
-  @override
-  State<_KeyBase> createState() => _KeyBaseState();
-}
-
-class _KeyBaseState extends State<_KeyBase> {
-  bool _pressed = false;
-
-  @override
-  Widget build(BuildContext context) {
-    return GestureDetector(
-      onTapDown: (_) => setState(() => _pressed = true),
-      onTapUp: (_) {
-        setState(() => _pressed = false);
-        widget.onTap();
-      },
-      onTapCancel: () => setState(() => _pressed = false),
-      onLongPress: widget.onLongPress,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 80),
-        width: 80,
-        height: 72,
-        decoration: BoxDecoration(
-          color: widget.transparent
-              ? Colors.transparent
-              : _pressed
-                  ? widget.c.purpleLight
-                  : widget.c.surface,
-          borderRadius: BorderRadius.circular(16),
-          border: widget.transparent
-              ? null
-              : Border.all(
-                  color: _pressed ? widget.c.purple : widget.c.border,
-                  width: 1,
-                ),
-        ),
-        alignment: Alignment.center,
-        child: widget.child,
       ),
     );
   }

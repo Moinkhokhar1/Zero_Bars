@@ -6,12 +6,12 @@ import 'package:flutter_tts/flutter_tts.dart';
 import '../providers/auth_provider.dart';
 import '../services/storage_service.dart';
 
-const _bg = Color(0xFFF3EBDD);
-const _dark = Color(0xFF1A0A00);
-const _border = Color(0xFF111111);
-const _orange = Color(0xFFC85A1E);
-const _muted = Color(0xFF9A7A5A);
-const _green = Color(0xFF1E6B37);
+const _bg = Color(0xFFF8F6F2);
+const _dark = Color(0xFF1B1625);
+const _border = Color(0xFFEBE6DC);
+const _orange = Color(0xFFE8480C);
+const _muted = Color(0xFF6B6478);
+const _green = Color(0xFF16A34A);
 
 class ReceiveScreen extends StatefulWidget {
   const ReceiveScreen({super.key});
@@ -129,8 +129,8 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                     height: 42,
                     decoration: BoxDecoration(
                       color: Colors.white.withOpacity(0.08),
-                      border: Border.all(color: Colors.white.withOpacity(0.15), width: 2),
-                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: Colors.white.withOpacity(0.15), width: 1),
+                      borderRadius: BorderRadius.circular(13),
                     ),
                     alignment: Alignment.center,
                     child: const Text("←", style: TextStyle(color: _bg, fontSize: 20, fontWeight: FontWeight.w900)),
@@ -157,7 +157,11 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
                 children: [
                   Expanded(
                     child: Container(
-                      decoration: BoxDecoration(border: Border.all(color: _border, width: 3)),
+                      clipBehavior: Clip.antiAlias,
+                      decoration: BoxDecoration(
+                        border: Border.all(color: _border, width: 1),
+                        borderRadius: BorderRadius.circular(20),
+                      ),
                       child: MobileScanner(
                         controller: _controller,
                         onDetect: _handleScan,
@@ -211,19 +215,31 @@ class _ReceiveScreenState extends State<ReceiveScreen> {
             ),
             const SizedBox(height: 32),
             Container(
-              decoration: BoxDecoration(color: _orange, border: Border.all(color: _border, width: 3)),
+              decoration: BoxDecoration(
+                color: _orange,
+                borderRadius: BorderRadius.circular(16),
+                boxShadow: [
+                  BoxShadow(
+                    color: _orange.withOpacity(0.35),
+                    blurRadius: 20,
+                    offset: const Offset(0, 8),
+                  ),
+                ],
+              ),
               child: Material(
                 color: Colors.transparent,
+                borderRadius: BorderRadius.circular(16),
                 child: InkWell(
+                  borderRadius: BorderRadius.circular(16),
                   onTap: () => setState(() {
                     _scanned = false;
                     _lastPayment = null;
                   }),
                   child: const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 14, horizontal: 32),
+                    padding: EdgeInsets.symmetric(vertical: 15, horizontal: 32),
                     child: Text(
-                      "SCAN NEXT PAYMENT",
-                      style: TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w900, letterSpacing: 2),
+                      "Scan next payment",
+                      style: TextStyle(color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w700),
                     ),
                   ),
                 ),

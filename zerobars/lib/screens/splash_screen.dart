@@ -3,11 +3,11 @@ import 'onboarding_carousel_screen.dart';
 
 // ── Design tokens (dark splash variant of the purple used across
 //    login_screen.dart / register_screen.dart) ─────────────────────
-const _splashBg = Color(0xFF0E0C16);
-const _purple = Color(0xFF6C4CF1);
-const _purpleGlow = Color(0xFF8B6BFF);
+const _splashBg = Color(0xFF0A0910);
+const _purple = Color(0xFF7C3AED);
+const _purpleGlow = Color(0xFFAB8BFF);
 
-/// First screen a brand-new user sees. Shows the Zerobars wordmark with a
+/// First screen a brand-new user sees. Shows the NextPay wordmark with a
 /// soft purple glow, then hands off to [OnboardingCarouselScreen] once the
 /// intro animation finishes.
 class SplashScreen extends StatefulWidget {
@@ -111,9 +111,9 @@ class _Wordmark extends StatelessWidget {
             shape: BoxShape.circle,
             boxShadow: [
               BoxShadow(
-                color: _purpleGlow.withValues(alpha: 0.45),
-                blurRadius: 80,
-                spreadRadius: 10,
+                color: _purpleGlow.withValues(alpha: 0.55),
+                blurRadius: 100,
+                spreadRadius: 14,
               ),
             ],
           ),
