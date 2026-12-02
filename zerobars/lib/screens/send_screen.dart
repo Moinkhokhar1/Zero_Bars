@@ -19,8 +19,6 @@ class _Zb {
   const _Zb(this.dark);
   final bool dark;
 
-  static const ink = Color(0xFF0E151C);
-
   Color get canvas => dark ? const Color(0xFF0B1117) : const Color(0xFFF5F6F2);
   Color get surface => dark ? const Color(0xFF121A22) : const Color(0xFFFFFFFF);
   Color get sunken => dark ? const Color(0xFF070B0F) : const Color(0xFFECEEE8);
@@ -35,6 +33,12 @@ class _Zb {
   Color get strong => dark ? const Color(0xFF3A4653) : const Color(0xFFC9CDC4);
   Color get actionPrimary =>
       dark ? const Color(0xFFEEF1EC) : const Color(0xFF0E151C);
+
+  /// Continue button fill, and the ink text that sits on it (14.5:1 contrast
+  /// in both themes).
+  static const volt = Color(0xFFC6F36B);
+  static const ink = Color(0xFF0E151C);
+
   Color get failed => dark ? const Color(0xFFFF8A7A) : const Color(0xFFB42318);
   Color get failedBg =>
       dark ? const Color(0x29FF8A7A) : const Color(0xFFFBE5E2);
@@ -93,12 +97,18 @@ class _SendScreenState extends State<SendScreen> {
     if (widget.scannedReceiverId != null) {
       _mobileController.text = widget.scannedReceiverId!;
     }
-    _mobileFocus.addListener(() => setState(() {}));
+    _mobileFocus.addListener(() {
+      if (mounted) setState(() {});
+    });
     Connectivity().checkConnectivity().then((r) {
-      if (mounted) setState(() => _online = r.any((x) => x != ConnectivityResult.none));
+      if (mounted) {
+        setState(() => _online = r.any((x) => x != ConnectivityResult.none));
+      }
     });
     _connSub = Connectivity().onConnectivityChanged.listen((r) {
-      if (mounted) setState(() => _online = r.any((x) => x != ConnectivityResult.none));
+      if (mounted) {
+        setState(() => _online = r.any((x) => x != ConnectivityResult.none));
+      }
     });
   }
 
@@ -133,6 +143,17 @@ class _SendScreenState extends State<SendScreen> {
     final userIdExtra = user.extra['user_id'];
     if (userIdExtra != null) return userIdExtra.toString();
     return user.id;
+  }
+
+  /// Back: refresh the wallet if we can, but never get stuck offline.
+  /// FIX: fetchWallet() throwing (offline) used to stop the pop entirely.
+  Future<void> _goBack() async {
+    try {
+      await context.read<AuthProvider>().fetchWallet();
+    } catch (e) {
+      debugPrint('FETCH WALLET ON BACK FAILED: $e');
+    }
+    if (mounted) Navigator.pop(context, true);
   }
 
   Future<void> _openContactProfile({
@@ -187,8 +208,10 @@ class _SendScreenState extends State<SendScreen> {
 
     try {
       if (isOnline) {
-        final response =
-        await ApiService.instance.get('/auth/users/by-phone/$input');
+        // FIX: encode the input so characters like "/" or "?" can't change
+        // which endpoint is called.
+        final response = await ApiService.instance
+            .get('/auth/users/by-phone/${Uri.encodeComponent(input)}');
 
         final user = Map<String, dynamic>.from(response.data);
         final userId = user['id']?.toString() ?? '';
@@ -362,10 +385,7 @@ class _SendScreenState extends State<SendScreen> {
             tooltip: 'Back',
             icon: Icon(Icons.arrow_back_ios_new_rounded,
                 size: 18, color: z.textPrimary),
-            onPressed: () async {
-              await context.read<AuthProvider>().fetchWallet();
-              if (mounted) Navigator.pop(context, true);
-            },
+            onPressed: _goBack,
           ),
           Expanded(
             child: Text('Send money',
@@ -492,34 +512,37 @@ class _SendScreenState extends State<SendScreen> {
   }
 
   Widget _errorBanner(_Zb z) {
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: z.failedBg,
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(Icons.error_rounded, size: 20, color: z.failed),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Text.rich(TextSpan(children: [
-              TextSpan(
-                  text: '${_bannerTitle ?? ''} ',
-                  style: _ts(15, FontWeight.w600, z.failed, h: 22)),
-              TextSpan(
-                  text: _bannerBody ?? '',
-                  style: _ts(15, FontWeight.w400, z.textSecondary, h: 22)),
-            ])),
-          ),
-        ],
+    return Semantics(
+      liveRegion: true,
+      child: Container(
+        width: double.infinity,
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(
+          color: z.failedBg,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(Icons.error_rounded, size: 20, color: z.failed),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text.rich(TextSpan(children: [
+                TextSpan(
+                    text: '${_bannerTitle ?? ''} ',
+                    style: _ts(15, FontWeight.w600, z.failed, h: 22)),
+                TextSpan(
+                    text: _bannerBody ?? '',
+                    style: _ts(15, FontWeight.w400, z.textSecondary, h: 22)),
+              ])),
+            ),
+          ],
+        ),
       ),
     );
   }
 
-  // 52 high, radius 12. No volt here: this step doesn't move money.
+  // 52 high, radius 12. The primary button is volt (C6F36B) with ink text.
   Widget _button(
       _Zb z, {
         required String label,
@@ -528,7 +551,8 @@ class _SendScreenState extends State<SendScreen> {
         bool loading = false,
       }) {
     final enabled = onPressed != null;
-    final Color? bg = primary ? (enabled || loading ? z.actionPrimary : z.sunken) : null;
+    final Color? bg =
+    primary ? (enabled || loading ? _Zb.volt : z.sunken) : null;
     final Color fg = primary
         ? (enabled || loading ? _Zb.ink : z.textMuted)
         : (enabled ? z.textPrimary : z.textMuted);

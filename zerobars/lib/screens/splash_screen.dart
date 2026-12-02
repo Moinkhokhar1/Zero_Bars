@@ -1,15 +1,12 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import '../theme/zb_tokens.dart';
+import '../widgets/zb_mark.dart';
 import 'onboarding_carousel_screen.dart';
 
-// ── Design tokens (dark splash variant of the purple used across
-//    login_screen.dart / register_screen.dart) ─────────────────────
-const _splashBg = Color(0xFF0A0910);
-const _purple = Color(0xFF7C3AED);
-const _purpleGlow = Color(0xFFAB8BFF);
-
-/// First screen a brand-new user sees. Shows the NextPay wordmark with a
-/// soft purple glow, then hands off to [OnboardingCarouselScreen] once the
-/// intro animation finishes.
+/// First screen a brand-new user sees: the ZeroBars mark and wordmark on ink,
+/// then a hand-off to [OnboardingCarouselScreen] once the intro finishes.
 class SplashScreen extends StatefulWidget {
   const SplashScreen({super.key});
 
@@ -19,149 +16,72 @@ class SplashScreen extends StatefulWidget {
 
 class _SplashScreenState extends State<SplashScreen>
     with SingleTickerProviderStateMixin {
-  late final AnimationController _controller;
-  late final Animation<double> _fade;
-  late final Animation<double> _scale;
+  static const _ease = Cubic(.2, 0, 0, 1); // ease.std
+
+  late final AnimationController _controller =
+  AnimationController(vsync: this);
+  late final Animation<double> _fade =
+  CurvedAnimation(parent: _controller, curve: _ease);
+
+  Timer? _timer;
+  bool _started = false;
 
   @override
-  void initState() {
-    super.initState();
-    _controller = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 900),
-    );
-    _fade = CurvedAnimation(parent: _controller, curve: Curves.easeOut);
-    _scale = Tween<double>(begin: 0.85, end: 1.0).animate(
-      CurvedAnimation(parent: _controller, curve: Curves.easeOutBack),
-    );
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_started) return;
+    _started = true;
+
+    // dur.slow 320. Reduced motion: a 120ms crossfade.
+    final reduce = MediaQuery.of(context).disableAnimations;
+    _controller.duration = Duration(milliseconds: reduce ? 120 : 320);
     _controller.forward();
 
-    Future.delayed(const Duration(milliseconds: 2000), () {
-      if (!mounted) return;
-      // IMPORTANT: push, never pushReplacement, here. This widget is
-      // rendered inline by AppRoot (main.dart) as its *first* route — the
-      // route AppRoot itself relies on staying put so it can pop back to
-      // it (and react to auth state) once login/registration succeeds.
-      // pushReplacement would remove that first route from the stack
-      // entirely and silently break sign-in.
-      Navigator.of(context).push(
-        PageRouteBuilder(
-          transitionDuration: const Duration(milliseconds: 450),
-          pageBuilder: (_, __, ___) => const OnboardingCarouselScreen(),
-          transitionsBuilder: (_, anim, __, child) =>
-              FadeTransition(opacity: anim, child: child),
+    _timer = Timer(const Duration(milliseconds: 2000), _next);
+  }
+
+  void _next() {
+    if (!mounted) return;
+    final reduce = MediaQuery.of(context).disableAnimations;
+    final dur = Duration(milliseconds: reduce ? 120 : 320);
+
+    // IMPORTANT: push, never pushReplacement, here. This widget is
+    // rendered inline by AppRoot (main.dart) as its *first* route, the
+    // route AppRoot itself relies on staying put so it can pop back to
+    // it (and react to auth state) once login/registration succeeds.
+    // pushReplacement would remove that first route from the stack
+    // entirely and silently break sign-in.
+    Navigator.of(context).push(
+      PageRouteBuilder(
+        transitionDuration: dur,
+        reverseTransitionDuration: dur,
+        pageBuilder: (_, __, ___) => const OnboardingCarouselScreen(),
+        transitionsBuilder: (_, anim, __, child) => FadeTransition(
+          opacity: anim.drive(CurveTween(curve: _ease)),
+          child: child,
         ),
-      );
-    });
+      ),
+    );
   }
 
   @override
   void dispose() {
+    _timer?.cancel();
     _controller.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: _splashBg,
-      body: SafeArea(
-        child: FadeTransition(
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.light,
+      child: Scaffold(
+        backgroundColor: ZbColors.light.slab, // ink-950, in both themes
+        body: FadeTransition(
           opacity: _fade,
-          child: ScaleTransition(
-            scale: _scale,
-            child: Column(
-              children: [
-                const Spacer(flex: 3),
-                _Wordmark(),
-                const SizedBox(height: 18),
-                const Text(
-                  "Payments made simple,\nfor real life.",
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: Color(0xFFB9B4CC),
-                    fontSize: 15,
-                    height: 1.5,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-                const Spacer(flex: 4),
-                const _FooterTags(),
-                const SizedBox(height: 28),
-              ],
-            ),
-          ),
+          child: const Center(child: ZbLockup()),
         ),
       ),
-    );
-  }
-}
-
-class _Wordmark extends StatelessWidget {
-  @override
-  Widget build(BuildContext context) {
-    return Stack(
-      alignment: Alignment.center,
-      children: [
-        // Soft glow behind the wordmark.
-        Container(
-          width: 220,
-          height: 120,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            boxShadow: [
-              BoxShadow(
-                color: _purpleGlow.withValues(alpha: 0.55),
-                blurRadius: 100,
-                spreadRadius: 14,
-              ),
-            ],
-          ),
-        ),
-        RichText(
-          text: const TextSpan(
-            style: TextStyle(
-              fontSize: 52,
-              fontWeight: FontWeight.w800,
-              letterSpacing: -1,
-            ),
-            children: [
-              TextSpan(text: "Zero", style: TextStyle(color: Colors.white)),
-              TextSpan(text: "Bars", style: TextStyle(color: _purpleGlow)),
-            ],
-          ),
-        ),
-        Positioned(
-          top: 4,
-          right: -6,
-          child: Icon(Icons.auto_awesome_rounded,
-              color: _purpleGlow.withValues(alpha: 0.9), size: 20),
-        ),
-      ],
-    );
-  }
-}
-
-class _FooterTags extends StatelessWidget {
-  const _FooterTags();
-
-  @override
-  Widget build(BuildContext context) {
-    const style = TextStyle(
-      color: Color(0xFF8E89A3),
-      fontSize: 13,
-      fontWeight: FontWeight.w500,
-    );
-    const dot = Text(" •  ", style: style);
-    return const Row(
-      mainAxisAlignment: MainAxisAlignment.center,
-      children: [
-        Text("Secure", style: style),
-        dot,
-        Text("Offline-ready", style: style),
-        dot,
-        Text("Instant", style: style),
-      ],
     );
   }
 }

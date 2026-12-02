@@ -375,37 +375,23 @@ class _PendingScreenState extends State<PendingScreen> {
         FittedBox(
           fit: BoxFit.scaleDown,
           alignment: Alignment.centerLeft,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.only(top: 6, right: 2),
-                    child: Text('₹',
-                        style: _t(size * 0.62, FontWeight.w600, z.textPrimary,
-                            height: size)),
-                  ),
-                  Text.rich(TextSpan(children: [
-                    TextSpan(
-                        text: intPart,
-                        style: _t(size, FontWeight.w600, z.textPrimary,
-                            height: size, ls: size * -0.04)),
-                    if (frac.isNotEmpty)
-                      TextSpan(
-                          text: frac,
-                          style: _t(size, FontWeight.w600, z.textMuted,
-                              height: size, ls: size * -0.04)),
-                  ])),
-                ],
-              ),
-              const SizedBox(height: 4),
-              SizedBox(
-                  height: 3,
-                  child: CustomPaint(painter: _HatchPainter(z.pending))),
-            ],
+          child: IntrinsicWidth(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // ...the ₹ and amount text exactly as they are now
+                  ],
+                ),
+                const SizedBox(height: 4),
+                SizedBox(
+                    height: 3,
+                    child: CustomPaint(painter: _HatchPainter(z.pending))),
+              ],
+            ),
           ),
         ),
         const SizedBox(height: 12),

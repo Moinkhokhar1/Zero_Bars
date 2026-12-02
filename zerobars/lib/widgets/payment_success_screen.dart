@@ -1,7 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:provider/provider.dart';
-import '../app_colors.dart';
-import '../providers/theme_provider.dart';
 import 'payment_success_animation.dart';
 
 class PaymentSuccessScreen extends StatefulWidget {
@@ -9,11 +6,15 @@ class PaymentSuccessScreen extends StatefulWidget {
   final String receiverName;
   final String transactionId;
 
+  /// Pass true when the payment was saved offline (not sent yet).
+  final bool offline;
+
   const PaymentSuccessScreen({
     super.key,
     required this.amount,
     required this.receiverName,
     this.transactionId = '',
+    this.offline = false,
   });
 
   @override
@@ -21,9 +22,13 @@ class PaymentSuccessScreen extends StatefulWidget {
 }
 
 class _PaymentSuccessScreenState extends State<PaymentSuccessScreen> {
+  late final DateTime _time = DateTime.now();
+  late final String _txnId = widget.transactionId.isNotEmpty
+      ? widget.transactionId
+      : 'TXN${DateTime.now().millisecondsSinceEpoch}';
   bool _navigated = false;
 
-  void _goHome() {
+  void _done() {
     if (_navigated || !mounted) return;
     _navigated = true;
     Navigator.of(context).pop();
@@ -31,22 +36,13 @@ class _PaymentSuccessScreenState extends State<PaymentSuccessScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = context.watch<ThemeProvider>();
-    final c = AppColors(isDark: theme.isDark);
-
-    return Scaffold(
-      backgroundColor: c.bg,
-      body: PaymentSuccessAnimation(
-        amount: widget.amount,
-        receiverName: widget.receiverName,
-        transactionId: widget.transactionId.isNotEmpty
-            ? widget.transactionId
-            : "TXN${DateTime.now().millisecondsSinceEpoch}",
-        mode: "Wallet Transfer",
-        timestamp: DateTime.now().toLocal().toString(),
-        onDone: _goHome,
-        c: c,
-      ),
+    return PaymentSuccessAnimation(
+      amount: widget.amount,
+      receiverName: widget.receiverName,
+      transactionId: _txnId,
+      time: _time,
+      offline: widget.offline,
+      onDone: _done,
     );
   }
 }

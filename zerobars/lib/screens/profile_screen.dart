@@ -34,6 +34,8 @@ class _Zb {
   Color get canvas => dark ? const Color(0xFF0B1117) : const Color(0xFFF5F6F2);
   Color get surface => dark ? const Color(0xFF121A22) : const Color(0xFFFFFFFF);
   Color get sunken => dark ? const Color(0xFF070B0F) : const Color(0xFFECEEE8);
+
+  // FIX: was the same dark colour in both themes, so text vanished in dark mode.
   Color get textPrimary =>
       dark ? const Color(0xFFEEF1EC) : const Color(0xFF0E151C);
   Color get textSecondary =>
@@ -45,6 +47,11 @@ class _Zb {
   Color get strong => dark ? const Color(0xFF3A4653) : const Color(0xFFC9CDC4);
   Color get actionPrimary =>
       dark ? const Color(0xFFEEF1EC) : const Color(0xFF0E151C);
+
+  /// Text/icon colour that sits ON actionPrimary (ink on off-white in dark,
+  /// white on ink in light).
+  Color get onActionPrimary => dark ? ink : Colors.white;
+
   Color get failed => dark ? const Color(0xFFFF8A7A) : const Color(0xFFB42318);
   Color get toastBg => dark ? const Color(0xFF1A242E) : const Color(0xFF0E151C);
 }
@@ -62,8 +69,7 @@ TextStyle _ts(double size, FontWeight w, Color color,
       fontFeatures: const [ui.FontFeature.tabularFigures()],
     );
 
-_Zb _zOf(BuildContext context) =>
-    _Zb(context.read<ThemeProvider>().isDark);
+_Zb _zOf(BuildContext context) => _Zb(context.read<ThemeProvider>().isDark);
 
 // Indian grouping; paise only when non-zero.
 String _group(String digits) {
@@ -134,7 +140,8 @@ class _Btn extends StatelessWidget {
         fg = enabled || loading ? _Zb.ink : z.textMuted;
       case _Kind.primary:
         bg = enabled || loading ? z.actionPrimary : z.sunken;
-        fg = enabled || loading ? _Zb.ink : z.textMuted;
+        // FIX: was a mistyped colour (0xECEEE8FF); now contrasts with the fill.
+        fg = enabled || loading ? z.onActionPrimary : z.textMuted;
       case _Kind.secondary:
         fg = enabled ? z.textPrimary : z.textMuted;
         border = BorderSide(color: enabled ? z.actionPrimary : z.hairline);
@@ -283,7 +290,9 @@ class ProfileScreen extends StatefulWidget {
 
 class _ProfileScreenState extends State<ProfileScreen> {
   final ScreenshotController _screenshotController = ScreenshotController();
-  // Always-mounted, painted (NOT Offstage) share target, parked off-screen.
+  // Always-mounted, painted (NOT Offstage) share target. It is covered by an
+  // opaque layer in build() so it is never visible, but it still paints so
+  // RepaintBoundary.toImage works.
   final GlobalKey _shareCaptureKey = GlobalKey();
   final ImagePicker _imagePicker = ImagePicker();
   File? _profileImage;
@@ -477,58 +486,117 @@ class _ProfileScreenState extends State<ProfileScreen> {
   // ── Share QR (captures the always-mounted target) ──────────────────────────
 
   Future<void> _handleShare() async {
+    String stage = 'initialization';
+
     try {
+      stage = 'finding QR capture boundary';
+
       final boundaryContext = _shareCaptureKey.currentContext;
+
       if (boundaryContext == null) {
-        if (mounted) _toast(context, 'Couldn’t prepare your QR code. Try again.');
-        return;
+        throw Exception('QR capture context is null');
       }
+
       final renderObject = boundaryContext.findRenderObject();
+
       if (renderObject is! RenderRepaintBoundary) {
-        if (mounted) _toast(context, 'Couldn’t prepare your QR code. Try again.');
-        return;
+        throw Exception('QR capture boundary not found');
       }
+
       final boundary = renderObject;
 
+      stage = 'waiting for frame rendering';
+
       await WidgetsBinding.instance.endOfFrame;
+
+      if (!boundary.attached || boundary.size.isEmpty) {
+        throw Exception('QR capture boundary is not ready');
+      }
+
       if (boundary.debugNeedsPaint) {
-        await Future<void>.delayed(const Duration(milliseconds: 50));
+        await Future<void>.delayed(
+          const Duration(milliseconds: 100),
+        );
+
         await WidgetsBinding.instance.endOfFrame;
       }
 
+      stage = 'capturing QR image';
+
       final image = await boundary.toImage(pixelRatio: 3.0);
-      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-      image.dispose();
+
+      ByteData? byteData;
+
+      try {
+        byteData = await image.toByteData(
+          format: ui.ImageByteFormat.png,
+        );
+      } finally {
+        image.dispose();
+      }
 
       if (byteData == null) {
-        if (mounted) _toast(context, 'Couldn’t prepare your QR code. Try again.');
-        return;
+        throw Exception('PNG conversion failed');
       }
+
+      stage = 'creating temporary image file';
 
       final dir = await getTemporaryDirectory();
+
       final file = File(
-          '${dir.path}/zerobars_qr_share_${DateTime.now().millisecondsSinceEpoch}.png');
-      await file.writeAsBytes(byteData.buffer.asUint8List(), flush: true);
-      if (!await file.exists()) throw Exception("QR share file was not created");
+        '${dir.path}/zerobars_qr_share_${DateTime.now().millisecondsSinceEpoch}.png',
+      );
+
+      await file.writeAsBytes(
+        byteData.buffer.asUint8List(),
+        flush: true,
+      );
+
+      if (!await file.exists() || await file.length() == 0) {
+        throw Exception('QR image file is missing or empty');
+      }
+
       if (!mounted) return;
 
+      stage = 'opening iOS share sheet';
+
       final size = MediaQuery.of(context).size;
+
       final result = await Share.shareXFiles(
-        [XFile(file.path, mimeType: 'image/png', name: 'zerobars_qr.png')],
+        [
+          XFile(
+            file.path,
+            mimeType: 'image/png',
+            name: 'zerobars_qr.png',
+          ),
+        ],
         text: 'Scan to pay me on ZeroBars',
         sharePositionOrigin: Rect.fromCenter(
-          center: Offset(size.width / 2, size.height * 0.75),
-          width: 200,
-          height: 50,
+          center: Offset(
+            size.width / 2,
+            size.height / 2,
+          ),
+          width: 1,
+          height: 1,
         ),
       );
+
       if (result.status == ShareResultStatus.dismissed) {
-        debugPrint("Share sheet dismissed by user");
+        debugPrint('QR share sheet dismissed');
+      } else {
+        debugPrint('QR sharing completed: ${result.status}');
       }
     } catch (e, stackTrace) {
-      debugPrint("QR Share error: $e");
+      debugPrint('QR SHARE FAILED AT: $stage');
+      debugPrint('ERROR: $e');
       debugPrintStack(stackTrace: stackTrace);
-      if (mounted) _toast(context, 'Couldn’t share your QR code. Try again.');
+
+      if (mounted) {
+        _toast(
+          context,
+          'Couldn’t share your QR code. Try again.',
+        );
+      }
     }
   }
 
@@ -644,7 +712,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
                       h: 26, ls: -0.2)),
             ),
             if (_profileImage != null) option('View photo', _openPhotoViewer),
-            option('Choose from gallery', () => _pickImage(ImageSource.gallery)),
+            option('Choose from gallery',
+                    () => _pickImage(ImageSource.gallery)),
             option('Take a photo', () => _pickImage(ImageSource.camera)),
             if (_profileImage != null)
               option('Remove photo', _removeImage, color: z.failed),
@@ -684,8 +753,8 @@ class _ProfileScreenState extends State<ProfileScreen> {
     });
   }
 
-  void _openQrScreen(String qrValue, String userName, String userId,
-      String initials) {
+  void _openQrScreen(
+      String qrValue, String userName, String userId, String initials) {
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (_) => _QrCodeScreen(
@@ -713,7 +782,9 @@ class _ProfileScreenState extends State<ProfileScreen> {
           fit: BoxFit.cover, width: size, height: size)
           : Center(
         child: Text(initials,
-            style: _ts(size * 0.32, FontWeight.w600, _Zb.ink,
+            // FIX: was always ink, which vanished on the ink avatar
+            // in light mode.
+            style: _ts(size * 0.32, FontWeight.w600, z.onActionPrimary,
                 h: size * 0.4)),
       ),
     );
@@ -767,6 +838,17 @@ class _ProfileScreenState extends State<ProfileScreen> {
     child: Column(children: rows),
   );
 
+  Widget _switch(_Zb z, {required bool value, ValueChanged<bool>? onChanged}) =>
+      Switch(
+        value: value,
+        onChanged: onChanged,
+        activeColor: z.canvas,
+        activeTrackColor: z.actionPrimary,
+        inactiveThumbColor: z.textMuted,
+        inactiveTrackColor: z.sunken,
+        trackOutlineColor: WidgetStatePropertyAll(z.strong),
+      );
+
   @override
   Widget build(BuildContext context) {
     final auth = context.watch<AuthProvider>();
@@ -813,58 +895,66 @@ class _ProfileScreenState extends State<ProfileScreen> {
       backgroundColor: z.canvas,
       body: Stack(
         children: [
-          // Hidden share target: mounted + painted, parked off-screen.
+          // Hidden share target. FIX: no Opacity wrapper (a white card at 1%
+          // opacity was still visible on the dark canvas). It paints fully,
+          // but the opaque cover below hides it.
           Positioned(
-            left: -1000,
+            left: 0,
             top: 0,
-            child: RepaintBoundary(
-              key: _shareCaptureKey,
-              child: Material(
-                color: Colors.white,
-                child: SizedBox(
-                  width: 320,
-                  child: Container(
-                    padding: const EdgeInsets.all(24),
+            child: ExcludeSemantics(
+              child: IgnorePointer(
+                child: RepaintBoundary(
+                  key: _shareCaptureKey,
+                  child: Material(
                     color: Colors.white,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Row(children: [
-                          Container(
-                            width: 40,
-                            height: 40,
-                            decoration: const BoxDecoration(
-                                color: _Zb.ink, shape: BoxShape.circle),
-                            clipBehavior: Clip.antiAlias,
-                            child: _profileImage != null
-                                ? Image.file(_profileImage!, fit: BoxFit.cover)
-                                : Center(
-                              child: Text(initialsShort,
-                                  style: _ts(14, FontWeight.w600,
-                                      Colors.white)),
+                    child: SizedBox(
+                      width: 320,
+                      child: Container(
+                        padding: const EdgeInsets.all(24),
+                        color: Colors.white,
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Row(children: [
+                              Container(
+                                width: 40,
+                                height: 40,
+                                decoration: const BoxDecoration(
+                                    color: _Zb.ink, shape: BoxShape.circle),
+                                clipBehavior: Clip.antiAlias,
+                                child: _profileImage != null
+                                    ? Image.file(_profileImage!,
+                                    fit: BoxFit.cover)
+                                    : Center(
+                                  child: Text(initialsShort,
+                                      style: _ts(14, FontWeight.w600,
+                                          Colors.white)),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(userName,
+                                    overflow: TextOverflow.ellipsis,
+                                    style:
+                                    _ts(17, FontWeight.w600, _Zb.ink)),
+                              ),
+                            ]),
+                            const SizedBox(height: 16),
+                            QrImageView(
+                              data: qrValue.isNotEmpty ? qrValue : "empty",
+                              size: 220,
+                              backgroundColor: Colors.white,
+                              eyeStyle: const QrEyeStyle(color: _Zb.ink),
+                              dataModuleStyle:
+                              const QrDataModuleStyle(color: _Zb.ink),
                             ),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Text(userName,
-                                overflow: TextOverflow.ellipsis,
-                                style: _ts(17, FontWeight.w600, _Zb.ink)),
-                          ),
-                        ]),
-                        const SizedBox(height: 16),
-                        QrImageView(
-                          data: qrValue.isNotEmpty ? qrValue : "empty",
-                          size: 220,
-                          backgroundColor: Colors.white,
-                          eyeStyle: const QrEyeStyle(color: _Zb.ink),
-                          dataModuleStyle:
-                          const QrDataModuleStyle(color: _Zb.ink),
+                            const SizedBox(height: 12),
+                            Text('Scan to pay me on ZeroBars',
+                                style: _ts(13, FontWeight.w400,
+                                    const Color(0xFF646C73))),
+                          ],
                         ),
-                        const SizedBox(height: 12),
-                        Text('Scan to pay me on ZeroBars',
-                            style: _ts(13, FontWeight.w400,
-                                const Color(0xFF646C73))),
-                      ],
+                      ),
                     ),
                   ),
                 ),
@@ -872,264 +962,272 @@ class _ProfileScreenState extends State<ProfileScreen> {
             ),
           ),
 
-          SafeArea(
-            child: Column(
-              children: [
-                // Header
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(8, 8, 20, 8),
-                  child: Row(
-                    children: [
-                      IconButton(
-                        tooltip: 'Back',
-                        icon: Icon(Icons.arrow_back_ios_new_rounded,
-                            size: 18, color: z.textPrimary),
-                        onPressed: () => Navigator.pushReplacement(
-                          context,
-                          MaterialPageRoute(builder: (_) => const HomeScreen()),
-                        ),
-                      ),
-                      Expanded(
-                        child: Text('Profile',
-                            style: _ts(28, FontWeight.w600, z.textPrimary,
-                                h: 32, ls: -0.56)),
-                      ),
-                    ],
-                  ),
-                ),
-
-                Expanded(
-                  child: ListView(
-                    padding: const EdgeInsets.fromLTRB(20, 8, 20, 32),
-                    children: [
-                      // Identity
-                      Row(
+          // Opaque cover for the whole screen (including under the status
+          // bar). Everything the user sees lives inside it.
+          Positioned.fill(
+            child: ColoredBox(
+              color: z.canvas,
+              child: SafeArea(
+                child: Column(
+                  children: [
+                    // Header
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 8, 20, 8),
+                      child: Row(
                         children: [
-                          Stack(
-                            clipBehavior: Clip.none,
-                            children: [
-                              Semantics(
-                                button: true,
-                                label: 'Profile photo',
-                                child: GestureDetector(
-                                  onTap: _profileImage != null
-                                      ? _openPhotoViewer
-                                      : _showPhotoSheet,
-                                  child: _avatar(z, initialsShort),
-                                ),
-                              ),
-                              Positioned(
-                                right: -4,
-                                bottom: -4,
-                                child: GestureDetector(
-                                  onTap: _showPhotoSheet,
-                                  child: Container(
-                                    width: 28,
-                                    height: 28,
-                                    decoration: BoxDecoration(
-                                      color: z.surface,
-                                      shape: BoxShape.circle,
-                                      border: Border.all(color: z.strong),
-                                    ),
-                                    child: Icon(Icons.edit_outlined,
-                                        size: 14, color: z.textPrimary),
-                                  ),
-                                ),
-                              ),
-                            ],
-                          ),
-                          const SizedBox(width: 16),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(userName,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: _ts(20, FontWeight.w600,
-                                        z.textPrimary,
-                                        h: 26, ls: -0.2)),
-                                if (userEmail.isNotEmpty)
-                                  Text(userEmail,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: _ts(15, FontWeight.w400,
-                                          z.textSecondary,
-                                          h: 22)),
-                                Text('Member since $memberSince',
-                                    style: _ts(13, FontWeight.w400,
-                                        z.textMuted,
-                                        h: 18)),
-                              ],
+                          IconButton(
+                            tooltip: 'Back',
+                            icon: Icon(Icons.arrow_back_ios_new_rounded,
+                                size: 18, color: z.textPrimary),
+                            onPressed: () => Navigator.pushReplacement(
+                              context,
+                              MaterialPageRoute(
+                                  builder: (_) => const HomeScreen()),
                             ),
+                          ),
+                          Expanded(
+                            child: Text('Profile',
+                                style: _ts(28, FontWeight.w600, z.textPrimary,
+                                    h: 32, ls: -0.56)),
                           ),
                         ],
                       ),
-                      const SizedBox(height: 24),
+                    ),
 
-                      // Wallet ID
-                      Container(
-                        padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
-                        decoration: BoxDecoration(
-                          color: z.surface,
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: z.hairline),
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
+                    Expanded(
+                      child: ListView(
+                        // Bottom padding clears the floating bottom nav so
+                        // "Account" and "Sign out" can scroll fully into view.
+                        padding: const EdgeInsets.fromLTRB(20, 8, 20, 120),
+                        children: [
+                          // Identity
+                          Row(
+                            children: [
+                              Stack(
+                                clipBehavior: Clip.none,
                                 children: [
-                                  Text('Wallet ID',
-                                      style: _ts(13, FontWeight.w500,
-                                          z.textMuted,
-                                          h: 16)),
-                                  const SizedBox(height: 2),
-                                  Text(userId.isNotEmpty ? userId : '—',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: _ts(15, FontWeight.w400,
-                                          z.textPrimary,
-                                          h: 20, mono: true)),
+                                  Semantics(
+                                    button: true,
+                                    label: 'Profile photo',
+                                    child: GestureDetector(
+                                      onTap: _profileImage != null
+                                          ? _openPhotoViewer
+                                          : _showPhotoSheet,
+                                      child: _avatar(z, initialsShort),
+                                    ),
+                                  ),
+                                  Positioned(
+                                    right: -4,
+                                    bottom: -4,
+                                    child: GestureDetector(
+                                      onTap: _showPhotoSheet,
+                                      child: Container(
+                                        width: 28,
+                                        height: 28,
+                                        decoration: BoxDecoration(
+                                          color: z.surface,
+                                          shape: BoxShape.circle,
+                                          border: Border.all(color: z.strong),
+                                        ),
+                                        child: Icon(Icons.edit_outlined,
+                                            size: 14, color: z.textPrimary),
+                                      ),
+                                    ),
+                                  ),
                                 ],
                               ),
-                            ),
-                            IconButton(
-                              tooltip: 'Copy wallet ID',
-                              constraints: const BoxConstraints(
-                                  minWidth: 48, minHeight: 48),
-                              icon: Icon(Icons.copy_rounded,
-                                  size: 20, color: z.textPrimary),
-                              onPressed: userId.isNotEmpty
-                                  ? () => _copyToClipboard(userId, 'Wallet ID')
-                                  : null,
-                            ),
-                            TextButton(
-                              onPressed: userId.isNotEmpty
-                                  ? () => _openQrScreen(
-                                  qrValue, userName, userId, initialsShort)
-                                  : null,
-                              style: TextButton.styleFrom(
-                                  minimumSize: const Size(48, 48),
-                                  foregroundColor: z.textPrimary),
-                              child: Text('My QR',
-                                  style: _ts(15, FontWeight.w600,
-                                      z.textPrimary,
-                                      h: 20)
-                                      .copyWith(
-                                      decoration:
-                                      TextDecoration.underline)),
-                            ),
-                          ],
-                        ),
-                      ),
-
-                      const SizedBox(height: 32),
-                      _sectionLabel(z, 'WALLET'),
-                      const SizedBox(height: 12),
-                      _group_(z, [
-                        _row(
-                          z,
-                          title: 'Offline wallet',
-                          subtitle: 'Recharge to spend without internet',
-                          onTap: _showOfflineWalletSheet,
-                          trailing: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(_money(offlineBalance),
-                                  style: _ts(15, FontWeight.w500,
-                                      z.textSecondary,
-                                      h: 20)),
-                              Icon(Icons.chevron_right_rounded,
-                                  color: z.textMuted, size: 24),
+                              const SizedBox(width: 16),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(userName,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: _ts(20, FontWeight.w600,
+                                            z.textPrimary,
+                                            h: 26, ls: -0.2)),
+                                    if (userEmail.isNotEmpty)
+                                      Text(userEmail,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: _ts(15, FontWeight.w400,
+                                              z.textSecondary,
+                                              h: 22)),
+                                    Text('Member since $memberSince',
+                                        style: _ts(13, FontWeight.w400,
+                                            z.textMuted,
+                                            h: 18)),
+                                  ],
+                                ),
+                              ),
                             ],
                           ),
-                          last: true,
-                        ),
-                      ]),
+                          const SizedBox(height: 24),
 
-                      const SizedBox(height: 32),
-                      _sectionLabel(z, 'SECURITY'),
-                      // APPEARANCE
-                      const SizedBox(height: 32),
-                      _sectionLabel(z, 'APPEARANCE'),
-                      const SizedBox(height: 12),
-
-                      _group_(z, [
-                        _row(
-                          z,
-                          title: 'Dark mode',
-                          subtitle: z.dark
-                              ? 'Dark appearance is enabled'
-                              : 'Light appearance is enabled',
-                          last: true,
-                          trailing: Switch(
-                            value: z.dark,
-                            onChanged: (_) {
-                              context.read<ThemeProvider>().toggle();
-                            },
-                            activeColor: z.canvas,
-                            activeTrackColor: z.actionPrimary,
-                            inactiveThumbColor: z.textMuted,
-                            inactiveTrackColor: z.sunken,
-                            trackOutlineColor: WidgetStatePropertyAll(z.strong),
+                          // Wallet ID
+                          Container(
+                            padding: const EdgeInsets.fromLTRB(16, 12, 8, 12),
+                            decoration: BoxDecoration(
+                              color: z.surface,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: z.hairline),
+                            ),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment:
+                                    CrossAxisAlignment.start,
+                                    children: [
+                                      Text('Wallet ID',
+                                          style: _ts(13, FontWeight.w500,
+                                              z.textMuted,
+                                              h: 16)),
+                                      const SizedBox(height: 2),
+                                      Text(userId.isNotEmpty ? userId : '—',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: _ts(15, FontWeight.w400,
+                                              z.textPrimary,
+                                              h: 20, mono: true)),
+                                    ],
+                                  ),
+                                ),
+                                IconButton(
+                                  tooltip: 'Copy wallet ID',
+                                  constraints: const BoxConstraints(
+                                      minWidth: 48, minHeight: 48),
+                                  icon: Icon(Icons.copy_rounded,
+                                      size: 20, color: z.textPrimary),
+                                  onPressed: userId.isNotEmpty
+                                      ? () => _copyToClipboard(
+                                      userId, 'Wallet ID')
+                                      : null,
+                                ),
+                                TextButton(
+                                  onPressed: userId.isNotEmpty
+                                      ? () => _openQrScreen(qrValue, userName,
+                                      userId, initialsShort)
+                                      : null,
+                                  style: TextButton.styleFrom(
+                                      minimumSize: const Size(48, 48),
+                                      foregroundColor: z.textPrimary),
+                                  child: Text('My QR',
+                                      style: _ts(15, FontWeight.w600,
+                                          z.textPrimary,
+                                          h: 20)
+                                          .copyWith(
+                                          decoration:
+                                          TextDecoration.underline)),
+                                ),
+                              ],
+                            ),
                           ),
-                        ),
-                      ]),
-                      const SizedBox(height: 12),
-                      _group_(z, [
-                        _row(
-                          z,
-                          title: 'Biometric lock',
-                          subtitle: _bioSupported
-                              ? 'Use fingerprint or face to unlock'
-                              : 'Not available on this device',
-                          last: true,
-                          trailing: _bioBusy
-                              ? SizedBox(
-                              width: 20,
-                              height: 20,
-                              child: CircularProgressIndicator(
-                                  strokeWidth: 2, color: z.textPrimary))
-                              : Switch(
-                            value: _biometricEnabled,
-                            onChanged:
-                            _bioSupported ? _toggleBiometric : null,
-                            activeColor: z.canvas,
-                            activeTrackColor: z.actionPrimary,
-                            inactiveThumbColor: z.textMuted,
-                            inactiveTrackColor: z.sunken,
-                            trackOutlineColor:
-                            WidgetStatePropertyAll(z.strong),
-                          ),
-                        ),
-                      ]),
 
-                      const SizedBox(height: 32),
-                      _sectionLabel(z, 'ACCOUNT'),
-                      const SizedBox(height: 12),
-                      _group_(z, [
-                        _row(
-                          z,
-                          title: 'Account details',
-                          subtitle: 'Name, email, wallet ID',
-                          onTap: () => _showAccountInfoSheet(
-                              userName, userEmail, userId, memberSince),
-                          last: true,
-                        ),
-                      ]),
+                          // WALLET
+                          const SizedBox(height: 32),
+                          _sectionLabel(z, 'WALLET'),
+                          const SizedBox(height: 12),
+                          _group_(z, [
+                            _row(
+                              z,
+                              title: 'Offline wallet',
+                              subtitle: 'Recharge to spend without internet',
+                              onTap: _showOfflineWalletSheet,
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Text(_money(offlineBalance),
+                                      style: _ts(15, FontWeight.w500,
+                                          z.textSecondary,
+                                          h: 20)),
+                                  Icon(Icons.chevron_right_rounded,
+                                      color: z.textMuted, size: 24),
+                                ],
+                              ),
+                              last: true,
+                            ),
+                          ]),
 
-                      const SizedBox(height: 32),
-                      _Btn(
-                          z: z,
-                          label: 'Sign out',
-                          kind: _Kind.destructive,
-                          onPressed: _handleLogout),
-                    ],
-                  ),
+                          // SECURITY (FIX: the biometric row was sitting under
+                          // APPEARANCE and SECURITY was an empty heading)
+                          const SizedBox(height: 32),
+                          _sectionLabel(z, 'SECURITY'),
+                          const SizedBox(height: 12),
+                          _group_(z, [
+                            _row(
+                              z,
+                              title: 'Biometric lock',
+                              subtitle: _bioSupported
+                                  ? 'Use fingerprint or face to unlock'
+                                  : 'Not available on this device',
+                              last: true,
+                              trailing: _bioBusy
+                                  ? SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      color: z.textPrimary))
+                                  : _switch(
+                                z,
+                                value: _biometricEnabled,
+                                onChanged: _bioSupported
+                                    ? _toggleBiometric
+                                    : null,
+                              ),
+                            ),
+                          ]),
+
+                          // APPEARANCE
+                          const SizedBox(height: 32),
+                          _sectionLabel(z, 'APPEARANCE'),
+                          const SizedBox(height: 12),
+                          _group_(z, [
+                            _row(
+                              z,
+                              title: 'Dark mode',
+                              subtitle: z.dark
+                                  ? 'Dark appearance is enabled'
+                                  : 'Light appearance is enabled',
+                              last: true,
+                              trailing: _switch(
+                                z,
+                                value: z.dark,
+                                onChanged: (_) =>
+                                    context.read<ThemeProvider>().toggle(),
+                              ),
+                            ),
+                          ]),
+
+                          // ACCOUNT
+                          const SizedBox(height: 32),
+                          _sectionLabel(z, 'ACCOUNT'),
+                          const SizedBox(height: 12),
+                          _group_(z, [
+                            _row(
+                              z,
+                              title: 'Account details',
+                              subtitle: 'Name, email, wallet ID',
+                              onTap: () => _showAccountInfoSheet(
+                                  userName, userEmail, userId, memberSince),
+                              last: true,
+                            ),
+                          ]),
+
+                          const SizedBox(height: 32),
+                          _Btn(
+                              z: z,
+                              label: 'Sign out',
+                              kind: _Kind.destructive,
+                              onPressed: _handleLogout),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
           ),
         ],
@@ -1381,10 +1479,14 @@ class _QrCodeScreen extends StatelessWidget {
       if (context.mounted) _toast(context, 'QR code saved to Photos');
     } on GalException catch (e) {
       debugPrint("Gal save error: ${e.type} ${e.platformException}");
-      if (context.mounted) _toast(context, 'Couldn’t save to Photos. Try again.');
+      if (context.mounted) {
+        _toast(context, 'Couldn’t save to Photos. Try again.');
+      }
     } catch (e) {
       debugPrint("Download error: $e");
-      if (context.mounted) _toast(context, 'Couldn’t save the QR code. Try again.');
+      if (context.mounted) {
+        _toast(context, 'Couldn’t save the QR code. Try again.');
+      }
     }
   }
 
@@ -1456,7 +1558,8 @@ class _QrCodeScreen extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 16),
-                    // Real data only: no logo overlay on the code.
+                    // Real data only: no logo overlay on the code. The QR
+                    // card stays white in both themes so it scans reliably.
                     Screenshot(
                       controller: screenshotController,
                       child: Container(
@@ -1480,8 +1583,7 @@ class _QrCodeScreen extends StatelessWidget {
                     Text(
                       'Ask the sender to scan this in ZeroBars. Works offline too.',
                       textAlign: TextAlign.center,
-                      style:
-                      _ts(15, FontWeight.w400, z.textMuted, h: 22),
+                      style: _ts(15, FontWeight.w400, z.textMuted, h: 22),
                     ),
                     const SizedBox(height: 32),
                     _Btn(

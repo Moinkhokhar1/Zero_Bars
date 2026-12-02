@@ -25,7 +25,7 @@ class _Zb {
   final bool dark;
 
   static const volt = Color(0xFFC6F36B);
-  static const ink = Color(0xFF0E151C);
+  static const ink = Color(0xFFF5F6F2);
 
   Color get canvas => dark ? const Color(0xFF0B1117) : const Color(0xFFF5F6F2);
   Color get surface => dark ? const Color(0xFF121A22) : const Color(0xFFFFFFFF);
@@ -112,12 +112,10 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
   void initState() {
     super.initState();
     _noteFocus.addListener(() => setState(() {}));
-    Connectivity().checkConnectivity().then((r) {
-      if (mounted) setState(() => _online = r.any((x) => x != ConnectivityResult.none));
-    });
-    _connSub = Connectivity().onConnectivityChanged.listen((r) {
-      if (mounted) setState(() => _online = r.any((x) => x != ConnectivityResult.none));
-    });
+    Connectivity().checkConnectivity().then(
+            (r) => _setOnline(r.any((x) => x != ConnectivityResult.none)));
+    _connSub = Connectivity().onConnectivityChanged.listen(
+            (r) => _setOnline(r.any((x) => x != ConnectivityResult.none)));
   }
 
   @override
@@ -147,9 +145,12 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
 
   double get _amountValue => double.tryParse(_amount) ?? 0;
 
-  double _available(AuthProvider auth) {
+  double _available(AuthProvider auth, {bool? online}) {
     final w = auth.user?.wallet;
-    final v = (w?.balance ?? 0).toDouble() - (w?.lockedBalance ?? 0).toDouble();
+    final isOnline = online ?? _online;
+    final v = isOnline
+        ? (w?.balance ?? 0).toDouble() - (w?.lockedBalance ?? 0).toDouble()
+        : (w?.offlineBalance ?? 0).toDouble();
     return v < 0 ? 0 : v;
   }
 
@@ -223,6 +224,18 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
     _errBody = null;
   }
 
+  void _setOnline(bool online) {
+    if (!mounted) return;
+    final auth = context.read<AuthProvider>();
+    setState(() {
+      _online = online;
+      // The amount may no longer fit the new mode's balance: go back and show why.
+      if (_reviewing && !_isPaying && !_uncertain &&
+          _amountValue > _available(auth)) {
+        _reviewing = false;
+      }
+    });
+  }
   // ── Payment (logic preserved from original, with safer failure handling) ───
 
   Future<void> _pay() async {
@@ -231,6 +244,9 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
     final amount = _amountValue;
     final auth = context.read<AuthProvider>();
     final ownerUserId = _resolveUserId(auth);
+    final onlineNow = await _isOnline();
+    if (!mounted) return;
+    final spendable = _available(auth, online: onlineNow);
 
     if (amount < kMinTransferAmount) {
       _setError('Amount is too low.',
@@ -242,9 +258,13 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
           'Your money is untouched. Log in again to continue.');
       return;
     }
-    if (amount > _available(auth)) {
-      _setError('That’s more than you can spend.',
-          'Your money is untouched. Go back and enter a smaller amount.');
+    if (amount > spendable) {
+      _setError(
+        'That’s more than you can spend.',
+        onlineNow
+            ? 'Your money is untouched. Go back and enter a smaller amount.'
+            : 'Your offline balance is ${_fmt(spendable)}. Your money is untouched. Go back and enter a smaller amount.',
+      );
       return;
     }
 
@@ -577,10 +597,14 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
                     const SizedBox(height: 8),
                     Text(
                       over
+                          ? (_online
                           ? '${_fmt(amount - available)} more than you can spend'
+                          : '${_fmt(amount - available)} more than your offline balance')
                           : tooLow
                           ? 'Minimum is ${_fmt(kMinTransferAmount)}'
-                          : '${_fmt(available)} available',
+                          : (_online
+                          ? '${_fmt(available)} available'
+                          : '${_fmt(available)} available offline'),
                       style: _t(15, FontWeight.w400,
                           over ? z.failed : z.textMuted, height: 22),
                     ),
@@ -608,7 +632,7 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
           _button(
             z,
             label: amount > 0 && !over ? 'Review ${_fmt(amount)}' : 'Review',
-            kind: _BtnKind.primary,
+            kind: _BtnKind.money,
             onPressed: canReview
                 ? () {
               FocusScope.of(context).unfocus();
@@ -718,14 +742,8 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
       child: InkWell(
         onTap: onTap,
         borderRadius: BorderRadius.circular(8),
-        child: Container(
-          constraints: const BoxConstraints(minHeight: 48),
-          padding: const EdgeInsets.symmetric(horizontal: 14),
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: z.hairline),
-          ),
+        child: Center(
+          widthFactor: 1,
           child: Text(label,
               style: _t(13, FontWeight.w500, z.textSecondary, height: 16)),
         ),
@@ -861,8 +879,11 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
   Widget _reviewStep(_Zb z, AuthProvider auth) {
     final amount = _amountValue;
     final offline = !_online;
-    final availableAfter = _available(auth) - amount;
-    final canPay = !_isPaying && !_uncertain;
+    final available = _available(auth);
+    final over = amount > available;
+    final availableAfter = available - amount;
+    final receiverPhone = widget.receiverPhone.trim();
+    final canPay = !_isPaying && !_uncertain && amount > 0 && !over;
 
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 20),
@@ -873,22 +894,30 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
               child: Column(
                 children: [
                   const SizedBox(height: 24),
-                  _bigAmountStatic(z, amount, held: offline),
+                  // Not hatched here: nothing is held until it is saved.
+                  _bigAmountStatic(z, amount, held: false),
                   const SizedBox(height: 8),
                   Text('to ${widget.receiverName}',
                       textAlign: TextAlign.center,
                       style: _t(17, FontWeight.w400, z.textSecondary,
                           height: 24)),
                   const SizedBox(height: 24),
-                  _ledgerRow(z, 'To',
-                      Text(widget.receiverName,
-                          textAlign: TextAlign.right,
-                          style: _t(17, FontWeight.w600, z.textPrimary,
-                              height: 22))),
-                  _ledgerRow(z, 'Mobile',
-                      Text(widget.receiverPhone,
+                  _ledgerRow(
+                    z,
+                    'To',
+                    Text(widget.receiverName,
+                        textAlign: TextAlign.right,
+                        style: _t(17, FontWeight.w600, z.textPrimary,
+                            height: 22)),
+                  ),
+                  if (receiverPhone.isNotEmpty)
+                    _ledgerRow(
+                      z,
+                      'Mobile',
+                      Text(receiverPhone,
                           style: _t(15, FontWeight.w400, z.textPrimary,
-                              height: 20, mono: true))),
+                              height: 20, mono: true)),
+                    ),
                   _ledgerRow(
                     z,
                     'Mode',
@@ -907,6 +936,14 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
                           style: _t(15, FontWeight.w400, z.textPrimary,
                               height: 20)),
                     ),
+                  const SizedBox(height: 12),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      'Make sure this is the right person. Payments can’t be reversed once settled.',
+                      style: _t(13, FontWeight.w400, z.textMuted, height: 18),
+                    ),
+                  ),
                   const SizedBox(height: 16),
                   Container(
                     width: double.infinity,
@@ -920,15 +957,18 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Text('Available after this',
+                            Text(
+                                over
+                                    ? 'Available to spend'
+                                    : 'Available after this',
                                 style: _t(15, FontWeight.w400, z.textSecondary,
                                     height: 22)),
-                            Text(_fmt(availableAfter),
+                            Text(_fmt(over ? available : availableAfter),
                                 style: _t(15, FontWeight.w600, z.textPrimary,
                                     height: 22)),
                           ],
                         ),
-                        if (offline) ...[
+                        if (offline && !over) ...[
                           const SizedBox(height: 8),
                           Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -943,6 +983,26 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
                       ],
                     ),
                   ),
+                  if (over) ...[
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Icon(Icons.close_rounded, size: 16, color: z.failed),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              '${_fmt(amount - available)} more than you can spend. Go back and enter a smaller amount.',
+                              style: _t(13, FontWeight.w400, z.failed,
+                                  height: 18),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   if (offline) ...[
                     const SizedBox(height: 12),
                     _offlineBanner(z, 0),
@@ -957,13 +1017,10 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
             ),
           ),
           if (_uncertain)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: _button(z,
-                  label: 'Back to Home',
-                  kind: _BtnKind.primary,
-                  onPressed: () => Navigator.of(context).pop(false)),
-            )
+            _button(z,
+                label: 'Back to Home',
+                kind: _BtnKind.primary,
+                onPressed: () => Navigator.of(context).pop(false))
           else
             _button(
               z,
@@ -972,7 +1029,12 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
                   : 'Pay ${_fmt(amount)}',
               kind: _BtnKind.money, // the one volt button on this screen
               loading: _isPaying,
-              onPressed: canPay ? _pay : null,
+              onPressed: canPay
+                  ? () {
+                HapticFeedback.mediumImpact(); // confirm payment
+                _pay();
+              }
+                  : null,
             ),
           const SizedBox(height: 16),
         ],
@@ -1012,17 +1074,18 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
     );
 
     if (held) {
-      amountRow = Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          amountRow,
-          const SizedBox(height: 4),
-          SizedBox(
-            height: 3,
-            width: double.infinity,
-            child: CustomPaint(painter: _HatchPainter(z.pending)),
-          ),
-        ],
+      amountRow = IntrinsicWidth(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            amountRow,
+            const SizedBox(height: 4),
+            SizedBox(
+              height: 3,
+              child: CustomPaint(painter: _HatchPainter(z.pending)),
+            ),
+          ],
+        ),
       );
     }
     return FittedBox(fit: BoxFit.scaleDown, child: amountRow);
@@ -1114,7 +1177,7 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
       fg = z.textMuted;
     } else if (kind == _BtnKind.money) {
       bg = _Zb.volt;
-      fg = _Zb.ink;
+      fg = const Color(0xFF0B1117);
     } else {
       bg = z.actionPrimary;
       fg = z.onActionPrimary;

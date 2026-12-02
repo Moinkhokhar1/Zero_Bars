@@ -19,6 +19,7 @@ import 'scanner_screen.dart';
 import 'pending_screen.dart';
 import 'history_screen.dart';
 import 'transaction_detail_screen.dart';
+import 'receive_screen.dart';
 
 // ══════════════════════════════════════════════════════════════════
 //  ZB-DS tokens (light → dark). Raw hex lives only here.
@@ -326,8 +327,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _openReceive() {
-    // TODO: wire to your Receive screen (zb wallet ID + QR).
-    _toast("Receive isn’t connected to this screen yet.");
+    _navigate(const ProfileScreen());
   }
 
   void _openOfflineSheet(_Z z, double held) {
