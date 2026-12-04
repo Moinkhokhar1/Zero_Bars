@@ -2,10 +2,11 @@
   "name": "server",
   "version": "1.0.0",
   "description": "",
-  "main": "index.js",
+  "main": "src/app.js",
   "scripts": {
-    "dev": "nodemon src/app.js",
+    "dev": "NODE_ENV=development nodemon src/app.js",
     "start": "node src/app.js",
+    "test": "node --test \"test/*.test.js\"",
     "postinstall": "prisma generate"
   },
   "keywords": [],
@@ -16,14 +17,11 @@
     "@prisma/client": "^6.8.2",
     "bcrypt": "^6.0.0",
     "cors": "^2.8.6",
-    "crypto-js": "^4.2.0",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
-    "firebase-admin": "^14.0.0",
     "jsonwebtoken": "^9.0.3",
     "prisma": "^6.8.2",
-    "twilio": "^6.0.2",
-    "uuid": "^14.0.0"
+    "twilio": "^6.0.2"
   },
   "devDependencies": {
     "nodemon": "^3.1.14"

@@ -1,24 +1,28 @@
 const jwt = require("jsonwebtoken");
 
-const authMiddleware = (req, res, next) => {
-  try {
-    const authHeader = req.headers.authorization;
-    // console.log("AUTH HEADER:", authHeader);          // ← add
-    // console.log("JWT_SECRET in middleware:", process.env.JWT_SECRET); // ← add
-    if (!authHeader) {
-      return res.status(401).json({
-        message: "No token provided",
-      });
-    }
+const unauthorized = (res, message) => res.status(401).json({ message });
 
-    const token = authHeader.split(" ")[1];
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
+const authMiddleware = (req, res, next) => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader) {
+    return unauthorized(res, "No token provided");
+  }
+
+  const [scheme, token] = authHeader.split(" ");
+  if (!scheme || scheme.toLowerCase() !== "bearer" || !token) {
+    return unauthorized(res, "Invalid token");
+  }
+
+  try {
+    // Pin the algorithm so a token can never select a different one.
+    const decoded = jwt.verify(token, process.env.JWT_SECRET, { algorithms: ["HS256"] });
+    if (!decoded || typeof decoded.id !== "string" || decoded.id.length === 0) {
+      return unauthorized(res, "Invalid token");
+    }
     req.user = decoded;
-    next();
-  } catch (error) {
-    return res.status(401).json({
-      message: "Invalid token",
-    });
+    return next();
+  } catch {
+    return unauthorized(res, "Invalid token");
   }
 };
 

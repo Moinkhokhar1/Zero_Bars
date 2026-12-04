@@ -1,9 +1,16 @@
 const express = require('express');
 const router = express.Router();
 const crypto = require('crypto');
-const { Prisma } = require('@prisma/client');
 const prisma = require('../config/db');
 const authMiddleware = require('../middleware/authMiddleware');
+const { parseAmount, generateNonce } = require('../utils/money');
+const { normalizePhone } = require('../utils/phoneUtils');
+const { createRateLimiter } = require('../middleware/rateLimit');
+const logger = require('../utils/logger');
+
+// Gateway traffic is authenticated by API key; the limiter only caps abuse
+// of a leaked key and failed-auth floods.
+const internalLimiter = createRateLimiter({ windowMs: 60 * 1000, max: 120 });
 
 // ── Internal API key middleware (constant-time comparison) ────
 function requireInternalKey(req, res, next) {
@@ -26,7 +33,7 @@ function requireInternalKey(req, res, next) {
 // Called by the gateway to fetch a sender's key for HMAC verification.
 // Does NOT generate one — the client must have synced it first.
 // ─────────────────────────────────────────────────────────────
-router.get('/users/:id/sms-key', requireInternalKey, async (req, res) => {
+router.get('/users/:id/sms-key', internalLimiter, requireInternalKey, async (req, res) => {
   try {
     const { id } = req.params;
 
@@ -50,7 +57,7 @@ router.get('/users/:id/sms-key', requireInternalKey, async (req, res) => {
 
     return res.json({ success: true, secretKey: user.sms_secret_key });
   } catch (err) {
-    console.error('[GET /users/:id/sms-key]', err.code || err.name);
+    logger.error('GET /users/:id/sms-key failed', err);
     return res.status(500).json({ success: false, message: 'Server error' });
   }
 });
@@ -59,22 +66,22 @@ router.get('/users/:id/sms-key', requireInternalKey, async (req, res) => {
 // ENDPOINT 2: POST /api/wallet/sms-transfer
 // Called by the gateway after it has independently verified the HMAC.
 // ─────────────────────────────────────────────────────────────
-router.post('/wallet/sms-transfer', requireInternalKey, async (req, res) => {
-  const { senderId, receiverId, amount } = req.body;
+router.post('/wallet/sms-transfer', internalLimiter, requireInternalKey, async (req, res) => {
+  const { senderId, receiverId, amount } = req.body ?? {};
 
   if (!senderId || !receiverId || !amount) {
     return res.status(400).json({ success: false, message: 'Missing fields' });
   }
 
-  let numericAmount;
-  try {
-    numericAmount = new Prisma.Decimal(amount).toDecimalPlaces(2);
-  } catch {
+  if (typeof senderId !== 'string' || typeof receiverId !== 'string') {
+    return res.status(400).json({ success: false, message: 'Missing fields' });
+  }
+
+  const parsedAmount = parseAmount(amount);
+  if (parsedAmount.error) {
     return res.status(400).json({ success: false, message: 'Invalid amount' });
   }
-  if (!numericAmount.isFinite() || numericAmount.lte(0)) {
-    return res.status(400).json({ success: false, message: 'Invalid amount' });
-  }
+  const numericAmount = parsedAmount.amount;
 
   if (senderId === receiverId) {
     return res.status(400).json({ success: false, message: 'Cannot transfer to yourself' });
@@ -123,7 +130,7 @@ router.post('/wallet/sms-transfer', requireInternalKey, async (req, res) => {
         data: { balance: { increment: numericAmount } },
       });
 
-      const nonce = BigInt(Date.now()) * 1000n + BigInt(Math.floor(Math.random() * 1000));
+      const nonce = generateNonce();
       const signature = crypto
         .createHash('sha256')
         .update(`${senderId}:${receiverId}:${numericAmount.toString()}:${nonce}`)
@@ -159,7 +166,7 @@ router.post('/wallet/sms-transfer', requireInternalKey, async (req, res) => {
     });
   } catch (err) {
     // Client-facing message stays generic-ish; full error only in logs.
-    console.error('[POST /wallet/sms-transfer]', err.message);
+    logger.error('POST /wallet/sms-transfer failed', err);
     const knownErrors = [
       'Sender not found',
       'Receiver not found',
@@ -180,8 +187,8 @@ router.post('/users/sync-sms-key', authMiddleware, async (req, res) => {
   try {
     const userId = req.user.id;
 
-    const { secretKey } = req.body;
-    if (!secretKey || typeof secretKey !== 'string' || secretKey.length < 16) {
+    const { secretKey } = req.body ?? {};
+    if (!secretKey || typeof secretKey !== 'string' || secretKey.length < 16 || secretKey.length > 512) {
       return res.status(400).json({ success: false, message: 'Invalid secret key' });
     }
 
@@ -192,7 +199,7 @@ router.post('/users/sync-sms-key', authMiddleware, async (req, res) => {
 
     return res.json({ success: true, message: 'SMS key synced' });
   } catch (err) {
-    console.error('[POST /users/sync-sms-key]', err.code || err.name);
+    logger.error('POST /users/sync-sms-key failed', err);
     return res.status(500).json({ success: false, message: 'Server error' });
   }
 });
@@ -204,10 +211,11 @@ router.post('/users/register-phone', authMiddleware, async (req, res) => {
   try {
     const userId = req.user.id;
 
-    const { phone } = req.body;
+    const { phone } = req.body ?? {};
     if (!phone) return res.status(400).json({ success: false, message: 'Phone required' });
 
-    const normalized = phone.startsWith('+') ? phone : `+91${phone}`;
+    const normalized = normalizePhone(phone);
+    if (!normalized) return res.status(400).json({ success: false, message: 'Invalid phone number' });
 
     await prisma.user.update({
       where: { id: userId },
@@ -219,7 +227,7 @@ router.post('/users/register-phone', authMiddleware, async (req, res) => {
     if (err.code === 'P2002') {
       return res.status(400).json({ success: false, message: 'Phone already registered to another account' });
     }
-    console.error('[POST /users/register-phone]', err.code || err.name);
+    logger.error('POST /users/register-phone failed', err);
     return res.status(500).json({ success: false, message: 'Server error' });
   }
 });

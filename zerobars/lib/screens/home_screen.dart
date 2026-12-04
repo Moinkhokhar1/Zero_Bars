@@ -25,6 +25,8 @@ import 'receive_screen.dart';
 //  ZB-DS tokens (light → dark). Raw hex lives only here.
 // ══════════════════════════════════════════════════════════════════
 const _volt = Color(0xFFC6F36B);
+// const _volt = Color(0xFF0074E4);
+
 const _ink950 = Color(0xFF0E151C);
 const _ink800 = Color(0xFF232F3B);
 const _ink400 = Color(0xFF8E979F);
@@ -333,12 +335,13 @@ class _HomeScreenState extends State<HomeScreen> {
   void _openOfflineSheet(_Z z, double held) {
     showModalBottomSheet(
       context: context,
+      isScrollControlled: true,
       backgroundColor: z.surface,
       elevation: 0,
       shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
       builder: (ctx) => SafeArea(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1339,6 +1342,7 @@ class _BottomNav extends StatelessWidget {
   });
 
   static const Color _lime = Color(0xFFC6F36B);
+  // static const Color _lime = Color(0xFF0074E4);
 
   static const List<_NavItem> _items = [
     _NavItem('Home', Icons.home_outlined, Icons.home_rounded),
@@ -1351,11 +1355,13 @@ class _BottomNav extends StatelessWidget {
   Widget build(BuildContext context) {
     final isDark = z.d;
     final glassColor = isDark
-        ? const Color(0xFF18212B).withOpacity(0.84)
-        : Colors.white.withOpacity(0.72);
+        ? const Color(0xFF18212B).withOpacity(0.1)
+        : Colors.white.withOpacity(0.1);
+        // ? Colors.white.withOpacity(0.72)
+        // : const Color(0xFF18212B).withOpacity(0.84);
     final rimColor = isDark
-        ? Colors.white.withOpacity(0.12)
-        : Colors.white.withOpacity(0.92);
+        ? Colors.white.withOpacity(0.20)
+        : Colors.white.withOpacity(0.95);
 
     return SafeArea(
       top: false,

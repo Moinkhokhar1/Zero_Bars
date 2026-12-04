@@ -1,5 +1,7 @@
+node_modules/
 .env
 *.env
-node_modules/
+!.env.example
+.DS_Store
 backup.sql
-server/src/config/firebase-service-account.json
+src/config/firebase-service-account.json

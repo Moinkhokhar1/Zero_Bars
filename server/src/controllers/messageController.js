@@ -1,30 +1,34 @@
 const prisma = require("../config/db");
+const logger = require("../utils/logger");
+
+const MAX_MESSAGES = 500;
 
 // GET /api/messages/:contactId — the chat thread between the logged-in
 // user and one contact, oldest first (same ordering the transaction
-// history feed uses).
+// history feed uses). Returns the most recent MAX_MESSAGES.
 const getMessages = async (req, res) => {
   try {
     const userId = req.user.id;
     const { contactId } = req.params;
 
-    if (!contactId || typeof contactId !== "string") {
+    if (!contactId || typeof contactId !== "string" || contactId.length > 64) {
       return res.status(400).json({ message: "contactId is required" });
     }
 
-    const messages = await prisma.message.findMany({
+    const latest = await prisma.message.findMany({
       where: {
         OR: [
           { sender_id: userId, receiver_id: contactId },
           { sender_id: contactId, receiver_id: userId },
         ],
       },
-      orderBy: { created_at: "asc" },
+      orderBy: { created_at: "desc" },
+      take: MAX_MESSAGES,
     });
 
-    res.status(200).json(messages);
+    res.status(200).json(latest.reverse());
   } catch (error) {
-    console.error("GET MESSAGES ERROR:", error);
+    logger.error("getMessages failed", error);
     res.status(500).json({ message: "Server Error" });
   }
 };
@@ -33,9 +37,9 @@ const getMessages = async (req, res) => {
 const sendMessage = async (req, res) => {
   try {
     const senderId = req.user.id;
-    const { receiverId, content } = req.body;
+    const { receiverId, content } = req.body ?? {};
 
-    if (!receiverId || typeof receiverId !== "string") {
+    if (!receiverId || typeof receiverId !== "string" || receiverId.length > 64) {
       return res.status(400).json({ message: "receiverId is required" });
     }
 
@@ -71,7 +75,7 @@ const sendMessage = async (req, res) => {
 
     res.status(201).json(message);
   } catch (error) {
-    console.error("SEND MESSAGE ERROR:", error);
+    logger.error("sendMessage failed", error);
     res.status(500).json({ message: "Server Error" });
   }
 };

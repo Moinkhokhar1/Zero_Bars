@@ -1,34 +1,48 @@
+const crypto = require("crypto");
 const prisma = require("../config/db");
+const logger = require("../utils/logger");
 const { normalizePhone } = require("../utils/phoneUtils");
 
-const OTP_LENGTH = 6;
 const OTP_EXPIRY_MINUTES = 10;
 const OTP_RESEND_SECONDS = 60;
 const MAX_ATTEMPTS = 5;
 
-function generateOtpCode() {
-  return String(Math.floor(100000 + Math.random() * 900000));
-}
+// Only an explicit NODE_ENV=development may echo OTPs; an unset NODE_ENV
+// must never fall back to a mode that exposes login codes.
+const isDevMode = () => process.env.NODE_ENV === "development";
+
+const generateOtpCode = () => String(crypto.randomInt(100000, 1000000));
+
+// OTPs are stored as keyed hashes so a database read does not reveal live codes.
+const hashOtp = (phone, code) =>
+  crypto
+    .createHmac("sha256", process.env.OTP_HASH_SECRET || process.env.JWT_SECRET || "")
+    .update(`otp:${phone}:${code}`)
+    .digest("hex");
+
+const safeEqual = (a, b) => {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+};
+
+let twilioClient = null;
+const getTwilio = () => {
+  if (!twilioClient) {
+    twilioClient = require("twilio")(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
+  }
+  return twilioClient;
+};
+
+const isSmsConfigured = () =>
+  Boolean(process.env.TWILIO_ACCOUNT_SID && process.env.TWILIO_AUTH_TOKEN && process.env.TWILIO_PHONE_NUMBER);
 
 async function sendOtpSms(phone, code) {
-  const accountSid = process.env.TWILIO_ACCOUNT_SID;
-  const authToken = process.env.TWILIO_AUTH_TOKEN;
-  const fromNumber = process.env.TWILIO_PHONE_NUMBER;
-
-  if (!accountSid || !authToken || !fromNumber) {
-    console.log(`[OTP DEV] Phone: ${phone} | Code: ${code}`);
-    return { sent: false, devMode: true };
-  }
-
-  const twilio = require("twilio")(accountSid, authToken);
-
-  await twilio.messages.create({
+  await getTwilio().messages.create({
     body: `Your NextPay login code is ${code}. Valid for ${OTP_EXPIRY_MINUTES} minutes.`,
-    from: fromNumber,
+    from: process.env.TWILIO_PHONE_NUMBER,
     to: phone,
   });
-
-  return { sent: true, devMode: false };
 }
 
 async function sendOtp(rawPhone) {
@@ -38,7 +52,13 @@ async function sendOtp(rawPhone) {
     return { ok: false, status: 400, message: "Invalid phone number" };
   }
 
-  const user = await prisma.user.findUnique({ where: { phone } });
+  const devMode = isDevMode() && !isSmsConfigured();
+  if (!isSmsConfigured() && !devMode) {
+    logger.error("OTP requested but Twilio is not configured");
+    return { ok: false, status: 503, message: "OTP service is unavailable" };
+  }
+
+  const user = await prisma.user.findUnique({ where: { phone }, select: { id: true } });
 
   if (!user) {
     return { ok: false, status: 404, message: "No account found with this phone number" };
@@ -64,34 +84,25 @@ async function sendOtp(rawPhone) {
   const code = generateOtpCode();
   const expiresAt = new Date(Date.now() + OTP_EXPIRY_MINUTES * 60 * 1000);
 
-  await prisma.otp.deleteMany({ where: { phone } });
-  await prisma.otp.create({
-    data: {
-      phone,
-      code,
-      expires_at: expiresAt,
-    },
-  });
+  await prisma.$transaction([
+    prisma.otp.deleteMany({ where: { phone } }),
+    prisma.otp.create({ data: { phone, code: hashOtp(phone, code), expires_at: expiresAt } }),
+  ]);
 
-  const smsResult = await sendOtpSms(phone, code);
-
-  const response = {
-    ok: true,
-    status: 200,
-    message: "OTP sent successfully",
-    phone,
-  };
-
-  if (smsResult.devMode && process.env.NODE_ENV !== "production") {
-    response.devOtp = code;
+  if (devMode) {
+    logger.info(`[OTP DEV] code for ${phone}: ${code}`);
+  } else {
+    await sendOtpSms(phone, code);
   }
 
+  const response = { ok: true, status: 200, message: "OTP sent successfully", phone };
+  if (devMode) response.devOtp = code;
   return response;
 }
 
 async function verifyOtp(rawPhone, rawCode) {
   const phone = normalizePhone(rawPhone);
-  const code = String(rawCode || "").trim();
+  const code = typeof rawCode === "string" || typeof rawCode === "number" ? String(rawCode).trim() : "";
 
   if (!phone) {
     return { ok: false, status: 400, message: "Invalid phone number" };
@@ -111,24 +122,31 @@ async function verifyOtp(rawPhone, rawCode) {
   }
 
   if (otpRecord.expires_at < new Date()) {
-    await prisma.otp.delete({ where: { id: otpRecord.id } });
+    await prisma.otp.deleteMany({ where: { id: otpRecord.id } });
     return { ok: false, status: 400, message: "OTP expired. Request a new one." };
   }
 
-  if (otpRecord.attempts >= MAX_ATTEMPTS) {
-    await prisma.otp.delete({ where: { id: otpRecord.id } });
+  // Claim an attempt atomically *before* comparing, so parallel guesses
+  // cannot exceed MAX_ATTEMPTS by racing the read-then-increment.
+  const claimed = await prisma.otp.updateMany({
+    where: { id: otpRecord.id, attempts: { lt: MAX_ATTEMPTS } },
+    data: { attempts: { increment: 1 } },
+  });
+
+  if (claimed.count === 0) {
+    await prisma.otp.deleteMany({ where: { id: otpRecord.id } });
     return { ok: false, status: 400, message: "Too many attempts. Request a new OTP." };
   }
 
-  if (otpRecord.code !== code) {
-    await prisma.otp.update({
-      where: { id: otpRecord.id },
-      data: { attempts: { increment: 1 } },
-    });
+  if (!safeEqual(otpRecord.code, hashOtp(phone, code))) {
     return { ok: false, status: 400, message: "Invalid OTP" };
   }
 
-  await prisma.otp.delete({ where: { id: otpRecord.id } });
+  // Single-use: only the request that actually deletes the row may log in.
+  const consumed = await prisma.otp.deleteMany({ where: { id: otpRecord.id } });
+  if (consumed.count === 0) {
+    return { ok: false, status: 400, message: "Invalid OTP" };
+  }
 
   const user = await prisma.user.findUnique({
     where: { phone },

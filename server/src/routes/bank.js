@@ -1,8 +1,15 @@
 const express = require('express');
 const router = express.Router();
-const { PrismaClient } = require('@prisma/client');
-const prisma = new PrismaClient();
+const prisma = require('../config/db');
 const authMiddleware = require('../middleware/authMiddleware');
+const { moneyLimiter } = require('../middleware/rateLimit');
+const { parseAmount } = require('../utils/money');
+const { HttpError } = require('../utils/httpError');
+const logger = require('../utils/logger');
+
+const MIN_WITHDRAWAL = 10;
+const IFSC_PATTERN = /^[A-Z]{4}0[A-Z0-9]{6}$/;
+const ACCOUNT_NUMBER_PATTERN = /^[A-Za-z0-9]{9,18}$/;
 
 // ── GET /api/bank-account ────────────────────────────────────────────────────
 router.get('/bank-account', authMiddleware, async (req, res) => {
@@ -22,49 +29,60 @@ router.get('/bank-account', authMiddleware, async (req, res) => {
       created_at:           account.createdAt,
     });
   } catch (err) {
-    console.error(err);
+    logger.error('GET /bank-account failed', err);
     return res.status(500).json({ detail: 'Server error' });
   }
 });
 
 // ── POST /api/bank-account ───────────────────────────────────────────────────
 router.post('/bank-account', authMiddleware, async (req, res) => {
-  const { account_number, ifsc_code, account_holder_name } = req.body;
+  const { account_number, ifsc_code, account_holder_name } = req.body ?? {};
 
   if (!account_number || !ifsc_code || !account_holder_name) {
     return res.status(400).json({ detail: 'All fields are required' });
   }
 
-  // Validate IFSC format
-  const ifscRegex = /^[A-Z]{4}0[A-Z0-9]{6}$/;
-  if (!ifscRegex.test(ifsc_code.toUpperCase())) {
+  if (
+    typeof account_number !== 'string' ||
+    typeof ifsc_code !== 'string' ||
+    typeof account_holder_name !== 'string' ||
+    account_holder_name.trim().length === 0 ||
+    account_holder_name.length > 100
+  ) {
+    return res.status(400).json({ detail: 'Invalid input' });
+  }
+
+  const ifsc = ifsc_code.trim().toUpperCase();
+  if (!IFSC_PATTERN.test(ifsc)) {
     return res.status(400).json({ detail: 'Invalid IFSC code' });
   }
 
-  // Validate account number length
-  if (account_number.length < 9 || account_number.length > 18) {
+  const accountNumber = account_number.trim();
+  if (!ACCOUNT_NUMBER_PATTERN.test(accountNumber)) {
     return res.status(400).json({ detail: 'Invalid account number' });
   }
+
+  const holderName = account_holder_name.trim();
 
   try {
     const account = await prisma.bankAccount.upsert({
       where:  { user_id: req.user.id },
       update: {
-        accountNumber:     account_number,
-        ifscCode:          ifsc_code.toUpperCase(),
-        accountHolderName: account_holder_name,
+        accountNumber,
+        ifscCode:          ifsc,
+        accountHolderName: holderName,
       },
       create: {
-        user_id:            req.user.id,
-        accountNumber:     account_number,
-        ifscCode:          ifsc_code.toUpperCase(),
-        accountHolderName: account_holder_name,
+        user_id:           req.user.id,
+        accountNumber,
+        ifscCode:          ifsc,
+        accountHolderName: holderName,
       },
     });
 
     return res.json({ message: 'Bank account saved', id: account.id });
   } catch (err) {
-    console.error(err);
+    logger.error('POST /bank-account failed', err);
     return res.status(500).json({ detail: 'Server error' });
   }
 });
@@ -81,60 +99,60 @@ router.delete('/bank-account', authMiddleware, async (req, res) => {
     if (err.code === 'P2025') {
       return res.status(404).json({ detail: 'No bank account found' });
     }
+    logger.error('DELETE /bank-account failed', err);
     return res.status(500).json({ detail: 'Server error' });
   }
 });
 
 // ── POST /api/withdraw ───────────────────────────────────────────────────────
-router.post('/withdraw', authMiddleware, async (req, res) => {
-  const { amount } = req.body;
+router.post('/withdraw', authMiddleware, moneyLimiter, async (req, res) => {
+  const rawAmount = req.body?.amount;
 
-  if (!amount || typeof amount !== 'number') {
+  // The existing client sends a JSON number; keep rejecting anything else.
+  if (typeof rawAmount !== 'number') {
     return res.status(400).json({ detail: 'Invalid amount' });
   }
-  if (amount < 10) {
+  const parsed = parseAmount(rawAmount);
+  if (parsed.error) {
+    return res.status(400).json({ detail: 'Invalid amount' });
+  }
+  const { amount } = parsed;
+  if (amount.lt(MIN_WITHDRAWAL)) {
     return res.status(400).json({ detail: 'Minimum withdrawal is ₹10' });
   }
 
+  const userId = req.user.id;
+
   try {
-    // Get wallet
-    const wallet = await prisma.wallet.findUnique({
-      where: { user_id: req.user.id },
-    });
+    // Everything happens in one transaction, and the debit is conditional on
+    // the balance still covering the amount, so concurrent withdrawals cannot
+    // overdraw the wallet (the old read-then-decrement could).
+    const { updatedWallet, withdrawal } = await prisma.$transaction(async (db) => {
+      const wallet = await db.wallet.findUnique({ where: { user_id: userId } });
+      if (!wallet) throw new HttpError(404, 'Wallet not found');
 
-    if (!wallet) {
-      return res.status(404).json({ detail: 'Wallet not found' });
-    }
+      const available = wallet.balance.minus(wallet.locked_balance);
+      const insufficient = new HttpError(
+        400,
+        `Insufficient balance. Available: ₹${available.toFixed(2)}`
+      );
+      if (amount.gt(available)) throw insufficient;
 
-    const available = wallet.balance - (wallet.locked_balance ?? 0);
+      const bankAccount = await db.bankAccount.findUnique({ where: { user_id: userId } });
+      if (!bankAccount) throw new HttpError(400, 'No bank account linked');
 
-    if (amount > available) {
-      return res.status(400).json({ detail: `Insufficient balance. Available: ₹${available.toFixed(2)}` });
-    }
-
-    // Check bank account exists
-    const bankAccount = await prisma.bankAccount.findUnique({
-      where: { user_id: req.user.id },
-    });
-
-    if (!bankAccount) {
-      return res.status(400).json({ detail: 'No bank account linked' });
-    }
-
-    // Atomic: debit wallet + create withdrawal in one transaction
-    const [updatedWallet, withdrawal] = await prisma.$transaction([
-      prisma.wallet.update({
-        where: { user_id: req.user.id },
+      const debit = await db.wallet.updateMany({
+        where: { user_id: userId, balance: { gte: amount.plus(wallet.locked_balance) } },
         data:  { balance: { decrement: amount } },
-      }),
-      prisma.withdrawal.create({
-        data: {
-          user_id: req.user.id,
-          amount: amount,
-          status: 'pending',
-        },
-      }),
-    ]);
+      });
+      if (debit.count === 0) throw insufficient;
+
+      const created = await db.withdrawal.create({
+        data: { user_id: userId, amount, status: 'pending' },
+      });
+      const refreshed = await db.wallet.findUnique({ where: { user_id: userId } });
+      return { updatedWallet: refreshed, withdrawal: created };
+    });
 
     // TODO: Trigger Razorpay Payout API here in production
     // const payout = await razorpay.payouts.create({ ... })
@@ -147,7 +165,10 @@ router.post('/withdraw', authMiddleware, async (req, res) => {
       new_balance:   updatedWallet.balance,
     });
   } catch (err) {
-    console.error(err);
+    if (err instanceof HttpError) {
+      return res.status(err.status).json({ detail: err.message });
+    }
+    logger.error('POST /withdraw failed', err);
     return res.status(500).json({ detail: 'Server error' });
   }
 });
@@ -169,6 +190,7 @@ router.get('/withdrawals', authMiddleware, async (req, res) => {
       processed_at: w.processedAt,
     })));
   } catch (err) {
+    logger.error('GET /withdrawals failed', err);
     return res.status(500).json({ detail: 'Server error' });
   }
 });
