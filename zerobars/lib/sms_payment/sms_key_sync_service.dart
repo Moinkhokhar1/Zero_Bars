@@ -8,6 +8,10 @@ import 'sms_crypto_util.dart';
 class SmsKeySyncService {
   static bool _synced = false;
 
+  /// Forget the "already synced" flag (call on logout) so the next account
+  /// that logs in on this device uploads its own copy of the key.
+  static void reset() => _synced = false;
+
   static Future<void> syncIfNeeded() async {
     if (_synced) return;
 

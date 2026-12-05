@@ -7,6 +7,7 @@ const { parseAmount, generateNonce } = require('../utils/money');
 const { normalizePhone } = require('../utils/phoneUtils');
 const { createRateLimiter } = require('../middleware/rateLimit');
 const logger = require('../utils/logger');
+const { settleOffline, toTimestampMs } = require('../services/offlineSettlement');
 
 // Gateway traffic is authenticated by API key; the limiter only caps abuse
 // of a leaked key and failed-auth floods.
@@ -65,16 +66,36 @@ router.get('/users/:id/sms-key', internalLimiter, requireInternalKey, async (req
 // ─────────────────────────────────────────────────────────────
 // ENDPOINT 2: POST /api/wallet/sms-transfer
 // Called by the gateway after it has independently verified the HMAC.
+//
+// Settles an OFFLINE payment: the sender's offline wallet pays, exactly as
+// the app's /sync/transactions does, and through the same settleOffline().
+// The txId (generated on the sender's device, covered by the SMS HMAC) is the
+// idempotency key shared with the sync path: if the app already synced this
+// payment (or the SMS is delivered twice) the result is `duplicate: true`
+// and no money moves. This endpoint never touches the sender's main balance.
 // ─────────────────────────────────────────────────────────────
-router.post('/wallet/sms-transfer', internalLimiter, requireInternalKey, async (req, res) => {
-  const { senderId, receiverId, amount } = req.body ?? {};
+const TX_ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/;
 
-  if (!senderId || !receiverId || !amount) {
+const SMS_ERRORS = {
+  insufficient_offline_balance: 'Insufficient offline balance',
+  invalid_transaction: 'Invalid transaction',
+  expired: 'Payment expired',
+  release_pending: 'Offline wallet is being released',
+};
+
+router.post('/wallet/sms-transfer', internalLimiter, requireInternalKey, async (req, res) => {
+  const { txId, senderId, receiverId, amount, timestamp } = req.body ?? {};
+
+  if (!txId || !senderId || !receiverId || !amount || !timestamp) {
     return res.status(400).json({ success: false, message: 'Missing fields' });
   }
 
-  if (typeof senderId !== 'string' || typeof receiverId !== 'string') {
+  if (typeof txId !== 'string' || typeof senderId !== 'string' || typeof receiverId !== 'string') {
     return res.status(400).json({ success: false, message: 'Missing fields' });
+  }
+
+  if (!TX_ID_PATTERN.test(txId)) {
+    return res.status(400).json({ success: false, message: 'Invalid transaction id' });
   }
 
   const parsedAmount = parseAmount(amount);
@@ -83,100 +104,54 @@ router.post('/wallet/sms-transfer', internalLimiter, requireInternalKey, async (
   }
   const numericAmount = parsedAmount.amount;
 
+  // When the sender's device created the payment, in epoch milliseconds
+  // (the gateway took it from the HMAC-verified SMS).
+  const timestampMs = toTimestampMs(timestamp);
+  if (timestampMs === null) {
+    return res.status(400).json({ success: false, message: 'Invalid timestamp' });
+  }
+
   if (senderId === receiverId) {
     return res.status(400).json({ success: false, message: 'Cannot transfer to yourself' });
   }
 
   try {
-    const result = await prisma.$transaction(async (tx) => {
-      const sender = await tx.user.findUnique({
-        where: { id: senderId },
-        select: { id: true, name: true, phone: true },
-      });
-      const receiver = await tx.user.findUnique({
-        where: { id: receiverId },
-        select: { id: true, name: true, phone: true },
-      });
-
-      if (!sender) throw new Error('Sender not found');
-      if (!receiver) throw new Error('Receiver not found');
-      if (!receiver.phone) throw new Error('Receiver has no phone number registered');
-
-      const receiverWallet = await tx.wallet.findUnique({ where: { user_id: receiverId } });
-      if (!receiverWallet) throw new Error('Receiver wallet not found');
-
-      // Atomic, conditional debit in one statement: Postgres checks
-      // (balance - locked_balance) >= amount as part of the same write
-      // that performs it, so two concurrent SMS transfers from the same
-      // sender can't both read a "sufficient" balance and both succeed.
-      // Prisma's query builder can't express a column-vs-column
-      // comparison in a WHERE clause, hence the raw SQL here.
-      const debited = await tx.$executeRaw`
-        UPDATE "Wallet"
-        SET balance = balance - ${numericAmount}
-        WHERE user_id = ${senderId}
-          AND (balance - locked_balance) >= ${numericAmount}
-      `;
-
-      if (debited === 0) {
-        // Either the sender has no wallet row, or balance was insufficient.
-        const senderWallet = await tx.wallet.findUnique({ where: { user_id: senderId } });
-        if (!senderWallet) throw new Error('Sender wallet not found');
-        throw new Error('Insufficient balance');
-      }
-
-      await tx.wallet.update({
-        where: { user_id: receiverId },
-        data: { balance: { increment: numericAmount } },
-      });
-
-      const nonce = generateNonce();
-      const signature = crypto
-        .createHash('sha256')
-        .update(`${senderId}:${receiverId}:${numericAmount.toString()}:${nonce}`)
-        .digest('hex');
-
-      await tx.transaction.create({
-        data: {
-          sender_id: senderId,
-          receiver_id: receiverId,
-          amount: numericAmount,
-          status: 'completed',
-          nonce,
-          signature,
-          is_offline: true,
-        },
-      });
-
-      return {
-        senderName: sender.name,
-        senderPhone: sender.phone,
-        receiverName: receiver.name,
-        receiverPhone: receiver.phone,
-      };
+    const status = await settleOffline({
+      txId,
+      senderId,
+      receiverId,
+      amount: numericAmount,
+      nonce: generateNonce(),
+      signature: 'sms-gateway',
+      timestampMs,
     });
+
+    if (status !== 'synced' && status !== 'duplicate') {
+      if (status === 'failed') {
+        return res.status(500).json({ success: false, message: 'Transfer failed' });
+      }
+      return res.status(400).json({ success: false, message: SMS_ERRORS[status] || 'Transfer failed' });
+    }
+
+    const [sender, receiver] = await Promise.all([
+      prisma.user.findUnique({ where: { id: senderId }, select: { name: true, phone: true } }),
+      prisma.user.findUnique({ where: { id: receiverId }, select: { name: true, phone: true } }),
+    ]);
 
     return res.json({
       success: true,
-      senderName: result.senderName,
-      senderPhone: result.senderPhone,
-      receiverName: result.receiverName,
-      receiverPhone: result.receiverPhone,
+      duplicate: status === 'duplicate',
+      senderName: sender?.name ?? null,
+      senderPhone: sender?.phone ?? null,
+      receiverName: receiver?.name ?? null,
+      // May be null: the money is settled either way; the gateway just can't
+      // text the receiver, who will see the payment in the app.
+      receiverPhone: receiver?.phone ?? null,
       amount: numericAmount.toFixed(2),
     });
   } catch (err) {
-    // Client-facing message stays generic-ish; full error only in logs.
     logger.error('POST /wallet/sms-transfer failed', err);
-    const knownErrors = [
-      'Sender not found',
-      'Receiver not found',
-      'Receiver has no phone number registered',
-      'Sender wallet not found',
-      'Receiver wallet not found',
-      'Insufficient balance',
-    ];
-    const message = knownErrors.includes(err.message) ? err.message : 'Transfer failed';
-    return res.status(400).json({ success: false, message });
+    return res.status(500).json({ success: false, message: 'Transfer failed' });
   }
 });
 

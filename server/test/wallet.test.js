@@ -188,7 +188,7 @@ test("sms gateway: internal endpoints require the API key (and fail closed if un
   await withServer(async (call) => {
     assert.equal((await call("GET", "/api/users/alice/sms-key")).status, 401);
     assert.equal((await call("GET", "/api/users/alice/sms-key", { headers: { "x-api-key": "wrong" } })).status, 401);
-    assert.equal((await call("POST", "/api/wallet/sms-transfer", { body: { senderId: "alice", receiverId: "bob", amount: 5 } })).status, 401);
+    assert.equal((await call("POST", "/api/wallet/sms-transfer", { body: { txId: "t1", senderId: "alice", receiverId: "bob", amount: 5 } })).status, 401);
     assert.equal((await call("GET", "/api/users/alice/sms-key", { headers: gw })).status, 200);
     const saved = process.env.BACKEND_API_KEY;
     delete process.env.BACKEND_API_KEY;
@@ -201,12 +201,15 @@ test("sms gateway: input validation (no 500s on object injection / hex amounts)"
   fake._db.users.find((u) => u.id === "bob").phone = "+919000000001";
   await withServer(async (call) => {
     for (const body of [
-      { senderId: { a: 1 }, receiverId: "bob", amount: 5 },
-      { senderId: "alice", receiverId: "bob", amount: "0x10" },
-      { senderId: "alice", receiverId: "bob", amount: -1 },
-      { senderId: "alice", receiverId: "alice", amount: 1 },
+      { txId: "t1", senderId: { a: 1 }, receiverId: "bob", amount: 5 },
+      { txId: { a: 1 }, senderId: "alice", receiverId: "bob", amount: 5 },
+      { txId: "bad id!", senderId: "alice", receiverId: "bob", amount: 5 },
+      { senderId: "alice", receiverId: "bob", amount: 5 },
+      { txId: "t1", senderId: "alice", receiverId: "bob", amount: "0x10" },
+      { txId: "t1", senderId: "alice", receiverId: "bob", amount: -1 },
+      { txId: "t1", senderId: "alice", receiverId: "alice", amount: 1 },
     ]) {
-      assert.equal((await call("POST", "/api/wallet/sms-transfer", { headers: gw, body })).status, 400, JSON.stringify(body));
+      assert.equal((await call("POST", "/api/wallet/sms-transfer", { headers: gw, body: { timestamp: Date.now(), ...body } })).status, 400, JSON.stringify(body));
     }
   });
 });

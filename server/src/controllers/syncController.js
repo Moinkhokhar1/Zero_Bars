@@ -1,18 +1,11 @@
 const crypto = require("crypto");
-const { Prisma } = require("@prisma/client");
 const prisma = require("../config/db");
 const logger = require("../utils/logger");
 const { parseAmount } = require("../utils/money");
+const { settleOffline, toTimestampMs } = require("../services/offlineSettlement");
 
 const MAX_BATCH_SIZE = 200;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/;
-
-class SettlementError extends Error {
-  constructor(status) {
-    super(status);
-    this.status = status;
-  }
-}
 
 /**
  * Signature scheme shared with the mobile client (unchanged so existing
@@ -50,10 +43,10 @@ function toNonce(value) {
 }
 
 /**
- * Settles one offline transaction. Returns the status string reported to the
- * client. Everything that changes money happens in a single database
- * transaction, guarded by conditional updates, so concurrent syncs cannot
- * double-spend an offline balance and a failure leaves no partial state.
+ * Validates and authenticates one offline transaction submitted by the app,
+ * then settles it through the shared settleOffline() (also used by the SMS
+ * path, so the two can never settle the same txId twice). Returns the status
+ * string reported to the client.
  */
 async function settle(tx, userId, secret, alreadySynced) {
   if (!tx || typeof tx !== "object") return "invalid_transaction";
@@ -74,64 +67,19 @@ async function settle(tx, userId, secret, alreadySynced) {
 
   const parsed = parseAmount(tx.amount);
   const nonce = toNonce(tx.nonce);
-  if (parsed.error || nonce === null) return "invalid_transaction";
+  const timestampMs = toTimestampMs(tx.timestamp);
+  if (parsed.error || nonce === null || timestampMs === null) return "invalid_transaction";
   const { amount } = parsed;
 
-  try {
-    await prisma.$transaction(async (db) => {
-      // Insert first: the unique id/nonce constraints reject replays before
-      // any balance is touched.
-      await db.transaction.create({
-        data: {
-          id: tx.txId,
-          sender_id: tx.sender,
-          receiver_id: tx.receiver,
-          amount,
-          status: "completed",
-          nonce,
-          signature: tx.signature,
-          is_offline: true,
-        },
-      });
-
-      // The sender's main `balance` was already debited when they recharged
-      // their offline wallet. Here we spend from the offline pool, atomically
-      // and only if it covers the amount.
-      const debit = await db.wallet.updateMany({
-        where: { user_id: tx.sender, offline_balance: { gte: amount } },
-        data: { offline_balance: { decrement: amount } },
-      });
-      if (debit.count === 0) throw new SettlementError("insufficient_offline_balance");
-
-      // The debit above holds the row lock, so this read is stable.
-      const wallet = await db.wallet.findUnique({
-        where: { user_id: tx.sender },
-        select: { locked_balance: true },
-      });
-      const lockedRelease = Prisma.Decimal.min(amount, wallet.locked_balance);
-      if (lockedRelease.gt(0)) {
-        await db.wallet.update({
-          where: { user_id: tx.sender },
-          data: { locked_balance: { decrement: lockedRelease } },
-        });
-      }
-
-      const credit = await db.wallet.updateMany({
-        where: { user_id: tx.receiver },
-        data: { balance: { increment: amount } },
-      });
-      if (credit.count === 0) throw new SettlementError("invalid_transaction");
-    });
-
-    return "synced";
-  } catch (err) {
-    if (err instanceof SettlementError) return err.status;
-    if (err.code === "P2002") return "duplicate";
-    // Foreign-key failure: sender or receiver user does not exist.
-    if (err.code === "P2003") return "invalid_transaction";
-    logger.error("Offline transaction settlement failed", err);
-    return "failed";
-  }
+  return settleOffline({
+    txId: tx.txId,
+    senderId: tx.sender,
+    receiverId: tx.receiver,
+    amount,
+    nonce,
+    signature: tx.signature,
+    timestampMs,
+  });
 }
 
 const syncTransactions = async (req, res) => {

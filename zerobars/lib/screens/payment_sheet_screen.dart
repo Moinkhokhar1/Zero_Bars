@@ -404,6 +404,9 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
       }
 
       final smsResult = await SmsPaymentService.instance.sendPayment(
+        // Same id as the queued offline transaction: lets the server settle
+        // the payment once even if both the SMS and the later sync arrive.
+        txId: result['transaction'].txId.toString(),
         senderId: senderId,
         receiverId: widget.receiverId,
         amount: amount,

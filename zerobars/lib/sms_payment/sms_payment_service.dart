@@ -28,6 +28,7 @@ class SmsPaymentService {
 
   /// Sends an offline payment SMS to the gateway.
   Future<SmsSendResult> sendPayment({
+    required String txId,
     required String senderId,
     required String receiverId,
     required double amount,
@@ -43,6 +44,7 @@ class SmsPaymentService {
 
     // 2. Build signed payload
     final payload = await SmsCryptoUtil.buildPayload(
+      txId: txId,
       senderId: senderId,
       receiverId: receiverId,
       amount: amount,

@@ -90,7 +90,14 @@ class SyncEngine {
       final results = response.data["results"] as List<dynamic>;
 
       final syncedTxIds = results
-          .where((tx) => tx["status"] == "synced")
+          // "duplicate" = already settled on the server (e.g. by the SMS
+          // path); "expired" = older than 48h, which the server will never
+          // settle (the sender keeps the money). Both are final, so unlock
+          // the funds and drop them from the queue instead of retrying forever.
+          .where((tx) =>
+              tx["status"] == "synced" ||
+              tx["status"] == "duplicate" ||
+              tx["status"] == "expired")
           .map((tx) => tx["txId"] as String)
           .toList();
 

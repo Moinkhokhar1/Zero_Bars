@@ -32,6 +32,10 @@ model Wallet {
   locked_balance  Decimal  @default(0) @db.Decimal(12, 2)
   updated_at      DateTime @updatedAt
   offline_balance Decimal  @default(0) @db.Decimal(12, 2)
+  // Set when the user asks to move their offline wallet back to the main
+  // balance. Starts the 48h window in which already-created offline payments
+  // can still settle. See releaseOfflineWallet in walletController.js.
+  offline_release_requested_at DateTime?
   user            User     @relation(fields: [user_id], references: [id])
 }
 

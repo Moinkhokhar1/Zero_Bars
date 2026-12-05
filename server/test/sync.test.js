@@ -11,7 +11,7 @@ test.beforeEach(() => {
 
 // Mirrors the mobile client's signing exactly.
 function signed(fields, secret = process.env.OFFLINE_TX_SECRET) {
-  const tx = { txId: "tx-1", sender: "alice", receiver: "bob", amount: 40, timestamp: "2026-12-01T10:00:00.000Z", nonce: 1001, status: "pending", ...fields };
+  const tx = { txId: "tx-1", sender: "alice", receiver: "bob", amount: 40, timestamp: new Date(Date.now() - 60_000).toISOString(), nonce: 1001, status: "pending", ...fields };
   const payload = { txId: tx.txId, sender: tx.sender, receiver: tx.receiver, amount: tx.amount, timestamp: tx.timestamp, nonce: tx.nonce, status: tx.status, synced: false };
   tx.signature = crypto.createHash("sha256").update(JSON.stringify(payload) + secret).digest("hex");
   return tx;

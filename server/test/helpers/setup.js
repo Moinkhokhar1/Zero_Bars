@@ -26,7 +26,7 @@ function reset() {
 
 function addUser(id, { phone, balance = 0, offline = 0, locked = 0, email = `${id}@example.com`, password = "x" } = {}) {
   fake._db.users.push({ id, name: `User ${id}`, email, password, phone: phone ?? null, sms_secret_key: "secret-key-for-" + id, created_at: new Date() });
-  fake._db.wallets.push({ id: `w-${id}`, user_id: id, balance: D(balance), locked_balance: D(locked), offline_balance: D(offline), updated_at: new Date() });
+  fake._db.wallets.push({ id: `w-${id}`, user_id: id, balance: D(balance), locked_balance: D(locked), offline_balance: D(offline), offline_release_requested_at: null, updated_at: new Date() });
 }
 
 const tokenFor = (id) => jwt.sign({ id }, process.env.JWT_SECRET, { algorithm: "HS256", expiresIn: "1h" });

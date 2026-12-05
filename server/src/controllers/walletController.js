@@ -1,6 +1,7 @@
 const prisma = require("../config/db");
 const logger = require("../utils/logger");
 const { parseAmount, generateNonce } = require("../utils/money");
+const { offlineTxMaxAgeMs } = require("../services/offlineSettlement");
 
 const MAX_NOTE_LENGTH = 200;
 const DEFAULT_HISTORY_LIMIT = 500;
@@ -225,6 +226,13 @@ const rechargeOfflineWallet = async (req, res) => {
     for (let attempt = 0; attempt < 2 && !updatedWallet; attempt += 1) {
       try {
         updatedWallet = await prisma.$transaction(async (tx) => {
+          // Money added now would be swept back by the pending release.
+          const current = await tx.wallet.findUnique({
+            where: { user_id: userId },
+            select: { offline_release_requested_at: true },
+          });
+          if (current?.offline_release_requested_at) throw new Error("RELEASE_PENDING");
+
           // Atomic + conditional: only succeeds if balance actually covers
           // it, same pattern as transferMoney — prevents a race between
           // two concurrent recharge requests over-debiting the balance.
@@ -260,6 +268,12 @@ const rechargeOfflineWallet = async (req, res) => {
           return wallet;
         });
       } catch (err) {
+        if (err.message === "RELEASE_PENDING") {
+          return res.status(409).json({
+            success: false,
+            message: "An offline wallet release is in progress. Cancel it to recharge.",
+          });
+        }
         if (err.message === "INSUFFICIENT_FUNDS") {
           return res.status(400).json({
             success: false,
@@ -284,10 +298,149 @@ const rechargeOfflineWallet = async (req, res) => {
   }
 };
 
+/// Moves the unspent offline wallet back to the main balance, safely.
+///
+/// Offline payments are valid for 48h (OFFLINE_TX_MAX_AGE_HOURS) from the
+/// moment the sender's device created them, and the server cannot know about
+/// one it has not received yet (the app may have been deleted before it
+/// synced). So the release is two steps with one endpoint:
+///
+///   1st call: records the request. From then on the server only settles
+///             payments created BEFORE the request. Responds 202 `pending`
+///             with `releaseAt` (= request + 48h). Repeat calls stay 202.
+///   after releaseAt: every payment created before the request has expired,
+///             so nothing can still be in flight. The call moves the whole
+///             offline balance to `balance` atomically and responds 200.
+const releaseOfflineWallet = async (req, res) => {
+  try {
+    const userId = req.user.id;
+    const maxAgeMs = offlineTxMaxAgeMs();
+
+    let outcome;
+    for (let attempt = 0; attempt < 2 && !outcome; attempt += 1) {
+      try {
+        outcome = await prisma.$transaction(async (tx) => {
+          const wallet = await tx.wallet.findUnique({
+            where: { user_id: userId },
+            select: { offline_balance: true, offline_release_requested_at: true },
+          });
+          if (!wallet) return { kind: "no_wallet" };
+
+          const now = new Date();
+          const requestedAt = wallet.offline_release_requested_at;
+
+          if (!requestedAt) {
+            if (wallet.offline_balance.lte(0)) return { kind: "nothing" };
+            await tx.wallet.update({
+              where: { user_id: userId },
+              data: { offline_release_requested_at: now },
+            });
+            return {
+              kind: "pending",
+              requestedAt: now,
+              releaseAt: new Date(now.getTime() + maxAgeMs),
+              amount: wallet.offline_balance,
+            };
+          }
+
+          const releaseAt = new Date(requestedAt.getTime() + maxAgeMs);
+          if (now < releaseAt) {
+            return { kind: "pending", requestedAt, releaseAt, amount: wallet.offline_balance };
+          }
+
+          // Window elapsed: complete the release. The balance condition
+          // makes it a no-op if anything touched the wallet since we read it.
+          const amount = wallet.offline_balance;
+          const claim = await tx.wallet.updateMany({
+            where: {
+              user_id: userId,
+              offline_release_requested_at: { lte: new Date(now.getTime() - maxAgeMs) },
+              offline_balance: amount,
+            },
+            data: {
+              offline_balance: 0,
+              locked_balance: 0,
+              offline_release_requested_at: null,
+              balance: { increment: amount },
+            },
+          });
+          if (claim.count === 0) return { kind: "conflict" };
+
+          if (amount.gt(0)) {
+            await tx.transaction.create({
+              data: {
+                sender_id: userId,
+                receiver_id: userId,
+                amount,
+                status: "completed",
+                nonce: generateNonce(),
+                signature: "offline-wallet-release",
+                note: "Offline wallet release",
+                is_offline: false,
+              },
+            });
+          }
+          return { kind: "released", amount };
+        });
+      } catch (err) {
+        const nonceCollision = err.code === "P2002" && attempt === 0;
+        if (!nonceCollision) throw err;
+      }
+    }
+
+    switch (outcome?.kind) {
+      case "no_wallet":
+        return res.status(404).json({ success: false, message: "Wallet not found" });
+      case "nothing":
+        return res.status(400).json({ success: false, message: "Nothing to release" });
+      case "conflict":
+        return res.status(409).json({ success: false, message: "Wallet changed, try again" });
+      case "pending":
+        return res.status(202).json({
+          success: true,
+          status: "pending",
+          requestedAt: outcome.requestedAt,
+          releaseAt: outcome.releaseAt,
+          offlineBalance: outcome.amount.toString(),
+        });
+      case "released": {
+        const wallet = await prisma.wallet.findUnique({ where: { user_id: userId } });
+        return res.json({
+          success: true,
+          status: "released",
+          released: outcome.amount.toString(),
+          wallet,
+        });
+      }
+      default:
+        return res.status(500).json({ success: false, message: "Release failed" });
+    }
+  } catch (error) {
+    logger.error("releaseOfflineWallet failed", error);
+    res.status(500).json({ success: false, message: "Release failed" });
+  }
+};
+
+/// Cancels a pending release so the offline wallet can be used again.
+const cancelOfflineRelease = async (req, res) => {
+  try {
+    await prisma.wallet.updateMany({
+      where: { user_id: req.user.id },
+      data: { offline_release_requested_at: null },
+    });
+    res.json({ success: true });
+  } catch (error) {
+    logger.error("cancelOfflineRelease failed", error);
+    res.status(500).json({ success: false, message: "Cancel failed" });
+  }
+};
+
 module.exports = {
   getWallet,
   getTransactions,
   transferMoney,
   getLatestIncoming,
   rechargeOfflineWallet,
+  releaseOfflineWallet,
+  cancelOfflineRelease,
 };

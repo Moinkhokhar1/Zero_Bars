@@ -21,7 +21,7 @@ class SmsCryptoUtil {
       // ── Sync to backend so gateway can verify HMAC ──────────
       if (userId != null) {
         try {
-          await ApiService.instance.post('/users/sms-key', data: {
+          await ApiService.instance.post('/users/sync-sms-key', data: {
             'secretKey': key,
           });
         } catch (e) {
@@ -41,8 +41,14 @@ class SmsCryptoUtil {
   }
 
   /// Builds and signs the SMS payload.
-  /// Format: PAY#senderId#receiverId#amount#timestamp#hmac
+  /// Format: PAY#txId#senderId#receiverId#amount#timestamp#hmac
+  ///
+  /// txId is the same UUID as the offline transaction saved in the pending
+  /// queue. The server uses it as the idempotency key, so the SMS and the
+  /// app's later sync settle the payment exactly once. It is covered by the
+  /// HMAC. Must match gateway.js (raw string + .substring(0, 32)).
   static Future<String> buildPayload({
+    required String txId,
     required String senderId,
     required String receiverId,
     required double amount,
@@ -50,9 +56,9 @@ class SmsCryptoUtil {
     final secretKey = await getOrCreateSecretKey(userId: senderId); // ← pass userId
     final timestamp = DateTime.now().millisecondsSinceEpoch ~/ 1000;
     final amountStr = amount.toStringAsFixed(2);
-    final raw = '$senderId:$receiverId:$amountStr:$timestamp';
+    final raw = '$txId:$senderId:$receiverId:$amountStr:$timestamp';
     final hmac = _sign(raw, secretKey);
-    return 'PAY#$senderId#$receiverId#$amountStr#$timestamp#$hmac';
+    return 'PAY#$txId#$senderId#$receiverId#$amountStr#$timestamp#$hmac';
   }
 
   /// Verifies an incoming payload. Returns parsed fields or null if invalid.
@@ -60,24 +66,26 @@ class SmsCryptoUtil {
     try {
       if (!sms.startsWith('PAY#')) return null;
       final parts = sms.split('#');
-      if (parts.length != 6) return null;
+      if (parts.length != 7) return null;
 
-      final senderId = parts[1];
-      final receiverId = parts[2];
-      final amount = parts[3];
-      final timestamp = int.parse(parts[4]);
-      final receivedHmac = parts[5];
+      final txId = parts[1];
+      final senderId = parts[2];
+      final receiverId = parts[3];
+      final amount = parts[4];
+      final timestamp = int.parse(parts[5]);
+      final receivedHmac = parts[6];
 
       // Reject if older than 120 seconds (replay protection)
       final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
       if ((now - timestamp).abs() > 120) return null;
 
       final secretKey = await getOrCreateSecretKey();
-      final raw = '$senderId:$receiverId:$amount:$timestamp';
+      final raw = '$txId:$senderId:$receiverId:$amount:$timestamp';
       final expectedHmac = _sign(raw, secretKey);
       if (expectedHmac != receivedHmac) return null;
 
       return {
+        'txId': txId,
         'senderId': senderId,
         'receiverId': receiverId,
         'amount': double.parse(amount),
@@ -92,6 +100,6 @@ class SmsCryptoUtil {
     final keyBytes = utf8.encode(key);
     final dataBytes = utf8.encode(data);
     final hmac = Hmac(sha256, keyBytes);
-    return hmac.convert(dataBytes).toString().substring(0, 16);
+    return hmac.convert(dataBytes).toString().substring(0, 32);
   }
 }

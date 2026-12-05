@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -5,6 +6,7 @@ import '../models/user.dart';
 import '../models/wallet.dart';
 import '../services/api_service.dart';
 import '../services/storage_service.dart';
+import '../sms_payment/sms_key_sync_service.dart';
 
 String _apiErrorMessage(DioException error, String fallback) {
   final data = error.response?.data;
@@ -258,6 +260,12 @@ class AuthProvider extends ChangeNotifier {
         await StorageService.setItem("user", jsonEncode(user!.toJson()));
         notifyListeners();
       }
+
+      // We are online and logged in: make sure the server (and so the SMS
+      // gateway) has this install's SMS signing key. After a reinstall the
+      // key is new, and without this every offline SMS payment would be
+      // rejected as "Invalid signature". Guarded and silent.
+      unawaited(SmsKeySyncService.syncIfNeeded());
     } catch (error) {
       debugPrint("FETCH WALLET ERROR: $error");
     }
@@ -287,6 +295,7 @@ class AuthProvider extends ChangeNotifier {
     await StorageService.removeItem("token");
     await StorageService.removeItem("user");
     await StorageService.removeItem("local_wallet");
+    SmsKeySyncService.reset();
 
     user = null;
     token = null;

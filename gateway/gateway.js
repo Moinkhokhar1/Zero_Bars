@@ -190,7 +190,8 @@ async function processPaymentSms(fromPhone, smsBody) {
   try {
     transferRes = await axios.post(
       `${BACKEND_URL}/wallet/sms-transfer`,
-      { txId, senderId, receiverId, amount: amountStr },
+      // timestamp (ms) lets the backend enforce the 48h validity window
+      { txId, senderId, receiverId, amount: amountStr, timestamp: timestamp * 1000 },
       { headers: { 'x-api-key': BACKEND_KEY } }
     );
   } catch (err) {

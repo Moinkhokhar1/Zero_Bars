@@ -29,7 +29,12 @@ class SyncService {
         final results = res.data['results'] as List;
 
         final syncedIds = results
-            .where((r) => r['status'] == 'synced')
+            // "duplicate" = already settled on the server (e.g. via SMS);
+            // "expired" = older than 48h and will never be settled. Both final.
+            .where((r) =>
+                r['status'] == 'synced' ||
+                r['status'] == 'duplicate' ||
+                r['status'] == 'expired')
             .map((r) => r['txId'] as String)
             .toSet();
 

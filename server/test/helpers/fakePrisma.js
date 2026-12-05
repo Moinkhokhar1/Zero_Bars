@@ -43,7 +43,8 @@ function applyData(row, data) {
       else if ("decrement" in v) row[k] = D(row[k]).minus(v.decrement);
       else row[k] = v;
     } else {
-      row[k] = v;
+      // Real Prisma hands back Decimal for Decimal columns even when a plain number was written.
+      row[k] = row[k] instanceof Prisma.Decimal && typeof v === "number" ? D(v) : v;
     }
   }
 }
@@ -104,7 +105,7 @@ function createFake() {
         delete row.wallet;
         Object.assign(row, rest);
         db[name].push(row);
-        if (wallet?.create) db.wallets.push({ id: crypto.randomUUID(), user_id: row.id, balance: D(0), locked_balance: D(0), offline_balance: D(0), ...wallet.create });
+        if (wallet?.create) db.wallets.push({ id: crypto.randomUUID(), user_id: row.id, balance: D(0), locked_balance: D(0), offline_balance: D(0), offline_release_requested_at: null, ...wallet.create });
         return include?.wallet ? { ...row, wallet: db.wallets.find((w) => w.user_id === row.id) } : { ...row };
       }
       db[name].push(row);
