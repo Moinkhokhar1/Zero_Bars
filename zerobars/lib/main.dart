@@ -12,6 +12,8 @@ import 'screens/login_screen.dart';
 import 'screens/home_screen.dart';
 import 'screens/onboarding_gate.dart';
 import 'screens/splash_screen.dart';
+import 'sms_payment/sms_listener_service.dart';
+import 'sms_payment/sms_payment_service.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -54,6 +56,7 @@ class AppRoot extends StatefulWidget {
 class _AppRootState extends State<AppRoot> with WidgetsBindingObserver {
   NetworkMonitor? _networkMonitor;
   bool _monitorStarted = false;
+  bool _smsStarted = false;
   bool _locked = true;
   bool _lockInitialized = false;   // ← new: avoids flashing wrong screen before lock state loads
   DateTime? _pausedAt;
@@ -119,6 +122,15 @@ class _AppRootState extends State<AppRoot> with WidgetsBindingObserver {
     debugPrint("NETWORK MONITOR INITIALIZED");
   }
 
+  Future<void> _startSmsIfNeeded() async {
+    if (_smsStarted) return;
+    _smsStarted = true;
+    // Ask for SMS permission up front so offline pay works with no network.
+    if (!await SmsPaymentService.instance.requestPermission()) return;
+    SmsPaymentEvents.listenFromService();
+    await initSmsListenerService();
+  }
+
   @override
   Widget build(BuildContext context) {
     final auth = context.watch<AuthProvider>();
@@ -131,6 +143,7 @@ class _AppRootState extends State<AppRoot> with WidgetsBindingObserver {
 
     if (auth.user != null && auth.token != null) {
       _startMonitorIfNeeded();
+      _startSmsIfNeeded();
       // PIN setup (new accounts) / lock screen (returning accounts) only
       // ever appears once someone is actually signed in — never before
       // registration or login.

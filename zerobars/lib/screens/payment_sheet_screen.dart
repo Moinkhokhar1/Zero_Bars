@@ -414,6 +414,15 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
       debugPrint(smsResult.success
           ? 'SMS SENT: ${smsResult.payload}'
           : 'SMS FAILED: ${smsResult.message}');
+      if (!smsResult.success && mounted) {
+        // Payment is saved on the phone and will sync when online; tell the
+        // user the receiver won't be paid by SMS.
+        AppSnack.show(
+          context,
+          '${smsResult.message} It will be paid when you are back online.',
+          type: AppSnackType.info,
+        );
+      }
 
       await ContactCacheService.instance.save(
         ownerUserId: senderId,

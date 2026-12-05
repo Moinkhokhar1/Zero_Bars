@@ -1,10 +1,8 @@
+import 'dart:async';
 import 'package:another_telephony/telephony.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'sms_config.dart';
 import 'sms_crypto_util.dart';
-
-/// Gateway number — replace with a real gateway SIM later.
-/// For now all payment SMSes go to this number.
-const String kGatewayNumber = '+917201074880';
 
 /// Result of an SMS send attempt.
 class SmsSendResult {
@@ -20,29 +18,31 @@ class SmsPaymentService {
 
   final Telephony _telephony = Telephony.instance;
 
-  /// Request SEND_SMS permission. Call once on app startup.
+  /// Request SEND_SMS / RECEIVE_SMS permission.
   Future<bool> requestPermission() async {
     final status = await Permission.sms.request();
     return status.isGranted;
   }
 
-  /// Sends an offline payment SMS to the gateway.
+  /// Sends an offline payment SMS to the gateway and waits for the real
+  /// Android send status (SENT), instead of assuming success.
   Future<SmsSendResult> sendPayment({
     required String txId,
     required String senderId,
     required String receiverId,
     required double amount,
   }) async {
-    // 1. Permission check
-    final hasPermission = await Permission.sms.isGranted;
-    if (!hasPermission) {
-      final granted = await requestPermission();
-      if (!granted) {
-        return SmsSendResult(success: false, message: 'SMS permission denied. Cannot send offline payment.');
+    // 1. Permission
+    if (!await Permission.sms.isGranted) {
+      if (!await requestPermission()) {
+        return SmsSendResult(
+          success: false,
+          message: 'SMS permission denied. Allow SMS to pay offline.',
+        );
       }
     }
 
-    // 2. Build signed payload
+    // 2. Signed payload: PAY#txId#senderId#receiverId#amount#timestamp#hmac
     final payload = await SmsCryptoUtil.buildPayload(
       txId: txId,
       senderId: senderId,
@@ -50,31 +50,35 @@ class SmsPaymentService {
       amount: amount,
     );
 
-    // 3. Send SMS
+    // 3. Send and wait for the status callback
+    final done = Completer<SmsSendResult>();
     try {
-      bool sent = false;
-
       await _telephony.sendSms(
         to: kGatewayNumber,
         message: payload,
+        // The payload is ~170 chars with UUID ids -> needs multipart.
+        isMultipart: payload.length > 160,
         statusListener: (SendStatus status) {
-          sent = status == SendStatus.SENT;
+          if (done.isCompleted) return;
+          if (status == SendStatus.SENT) {
+            done.complete(SmsSendResult(
+              success: true,
+              message: 'Payment SMS sent to gateway.',
+              payload: payload,
+            ));
+          }
         },
       );
-
-      // Small wait for status callback
-      await Future.delayed(const Duration(seconds: 2));
-
-      return SmsSendResult(
-        success: true,
-        message: 'Payment SMS sent to gateway.',
-        payload: payload,
-      );
     } catch (e) {
-      return SmsSendResult(
-        success: false,
-        message: 'Failed to send SMS: $e',
-      );
+      return SmsSendResult(success: false, message: 'Failed to send SMS: $e');
     }
+
+    return done.future.timeout(
+      const Duration(seconds: 20),
+      onTimeout: () => SmsSendResult(
+        success: false,
+        message: 'SMS was not confirmed as sent (no signal or no SIM?).',
+      ),
+    );
   }
 }

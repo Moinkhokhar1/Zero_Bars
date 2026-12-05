@@ -6,9 +6,9 @@ import 'package:flutter_background_service_android/flutter_background_service_an
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:another_telephony/telephony.dart'; // ← replaces telephony
+import 'sms_config.dart';
 import 'sms_crypto_util.dart';
 
-const String kGatewayNumber = '+15054793064';
 const _notifChannelId = 'offlinepay_sms';
 const _notifChannelName = 'OfflinePay SMS Listener';
 
@@ -117,7 +117,8 @@ Future<void> _configureTts(FlutterTts tts) async {
 }
 
 bool _isConfirmationSms(String from, String body) {
-  return from.contains('7201074880') || body.startsWith('PAY_CONFIRM#');
+  return from.contains(kGatewayNumber.replaceAll('+', '')) &&
+      body.startsWith('PAY_CONFIRM#');
 }
 
 Map<String, String>? _parseConfirmation(String body) {
