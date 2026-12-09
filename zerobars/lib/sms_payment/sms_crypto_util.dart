@@ -44,9 +44,9 @@ class SmsCryptoUtil {
   /// Format: PAY#txId#senderId#receiverId#amount#timestamp#hmac
   ///
   /// txId is the same UUID as the offline transaction saved in the pending
-  /// queue. The server uses it as the idempotency key, so the SMS and the
-  /// app's later sync settle the payment exactly once. It is covered by the
-  /// HMAC. Must match gateway.js (raw string + .substring(0, 32)).
+  /// queue. The gateway uses it to avoid duplicate notify SMS. Settlement
+  /// uses the same id on /sync/transactions. HMAC must match gateway.js
+  /// (raw string + .substring(0, 32)).
   static Future<String> buildPayload({
     required String txId,
     required String senderId,

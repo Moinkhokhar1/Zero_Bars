@@ -44,9 +44,8 @@ function toNonce(value) {
 
 /**
  * Validates and authenticates one offline transaction submitted by the app,
- * then settles it through the shared settleOffline() (also used by the SMS
- * path, so the two can never settle the same txId twice). Returns the status
- * string reported to the client.
+ * then settles it through settleOffline(). SMS never settles. Returns the
+ * status string reported to the client.
  */
 async function settle(tx, userId, secret, alreadySynced) {
   if (!tx || typeof tx !== "object") return "invalid_transaction";

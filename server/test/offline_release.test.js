@@ -26,8 +26,6 @@ function signed(fields, secret = process.env.OFFLINE_TX_SECRET) {
   return tx;
 }
 const appSync = (call, user, transactions) => call("POST", "/api/sync/transactions", { token: tokenFor(user), body: { transactions } });
-const smsPay = (call, body = {}) =>
-  call("POST", "/api/wallet/sms-transfer", { headers: gw, body: { txId: "tx-1", senderId: "alice", receiverId: "bob", amount: "10.00", timestamp: Date.now() - 60_000, ...body } });
 const release = (call, user = "alice") => call("POST", "/api/wallet/offline-wallet/release", { token: tokenFor(user), body: {} });
 const cancel = (call, user = "alice") => call("DELETE", "/api/wallet/offline-wallet/release", { token: tokenFor(user) });
 const setRequestedAgo = (userId, ms) => { walletOf(userId).offline_release_requested_at = new Date(Date.now() - ms); };
@@ -54,13 +52,16 @@ test("a payment just inside 48h still settles", async () => {
   });
 });
 
-test("a payment older than 48h is rejected on the SMS path too", async () => {
+test("retired SMS settle (410) never pays, even for an otherwise valid payload", async () => {
   seed();
   await withServer(async (call) => {
-    const r = await smsPay(call, { timestamp: Date.now() - 49 * HOUR });
-    assert.equal(r.status, 400);
-    assert.equal(r.json.message, "Payment expired");
+    const r = await call("POST", "/api/wallet/sms-transfer", {
+      headers: gw,
+      body: { txId: "tx-1", senderId: "alice", receiverId: "bob", amount: "10.00", timestamp: Date.now() - 60_000 },
+    });
+    assert.equal(r.status, 410);
     assert.equal(walletOf("alice").offline_balance.toString(), "100");
+    assert.equal(walletOf("bob").balance.toString(), "0");
   });
 });
 
@@ -76,7 +77,6 @@ test("an invalid timestamp is rejected, not treated as fresh", async () => {
   seed();
   await withServer(async (call) => {
     assert.equal((await appSync(call, "alice", [signed({ timestamp: "not-a-date" })])).json.results[0].status, "invalid_transaction");
-    assert.equal((await smsPay(call, { timestamp: "nope" })).status, 400);
     assert.equal(walletOf("alice").offline_balance.toString(), "100");
   });
 });
@@ -130,17 +130,18 @@ test("release step 2: after 48h the unspent offline wallet moves to the main bal
   });
 });
 
-test("scenario: pays ₹10 offline, app deleted, SMS settles it; reinstall + release returns exactly the unspent ₹90", async () => {
+test("scenario: SMS notify does not settle; without app sync, release returns the full offline wallet", async () => {
   seed();
   await withServer(async (call) => {
-    assert.equal((await smsPay(call)).status, 200);           // receiver paid via SMS
-    assert.equal(walletOf("bob").balance.toString(), "10");
-    await release(call);                                      // after reinstall
+    const notify = await call("GET", "/api/users/bob/notify-info", { headers: gw });
+    assert.equal(notify.status, 200);
+    assert.equal(walletOf("bob").balance.toString(), "0");
+    await release(call);
     setRequestedAgo("alice", 49 * HOUR);
     const r = await release(call);
-    assert.equal(r.json.released, "90");
-    assert.equal(walletOf("alice").balance.toString(), "90");
-    assert.equal(walletOf("bob").balance.toString(), "10");   // no one lost anything
+    assert.equal(r.json.released, "100");
+    assert.equal(walletOf("alice").balance.toString(), "100");
+    assert.equal(walletOf("bob").balance.toString(), "0");
   });
 });
 
@@ -158,15 +159,12 @@ test("payments created BEFORE the request still settle during the window", async
   });
 });
 
-test("payments created AFTER the request are rejected (app sync and SMS)", async () => {
+test("payments created AFTER the request are rejected on app sync", async () => {
   seed();
   await withServer(async (call) => {
     await release(call);
     const after = Date.now() + 1000;
     assert.equal((await appSync(call, "alice", [signed({ timestamp: after })])).json.results[0].status, "release_pending");
-    const s = await smsPay(call, { txId: "tx-2", timestamp: after });
-    assert.equal(s.status, 400);
-    assert.equal(s.json.message, "Offline wallet is being released");
     assert.equal(walletOf("alice").offline_balance.toString(), "100");
     assert.equal(walletOf("bob").balance.toString(), "0");
   });

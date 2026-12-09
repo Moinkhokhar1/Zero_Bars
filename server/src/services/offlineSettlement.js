@@ -29,13 +29,11 @@ class SettlementError extends Error {
 }
 
 /**
- * The ONE place an offline payment moves money. Both settlement paths call
- * it: the app's /sync/transactions and the SMS gateway's /wallet/sms-transfer.
+ * The ONE place an offline payment moves money. Called from the app's
+ * POST /sync/transactions. SMS is notify-only and must not call this.
  *
  * The Transaction row is inserted with id = txId. That primary key is the
- * idempotency key shared by both paths, so whichever path arrives second
- * gets "duplicate" and moves no money. A payment can therefore be reported
- * by the sender's app, by the SMS, or by both, and is settled exactly once.
+ * idempotency key, so a replayed sync gets "duplicate" and moves no money.
  *
  * Money moves only inside one database transaction:
  *   sender.offline_balance -= amount   (conditional: must cover it)

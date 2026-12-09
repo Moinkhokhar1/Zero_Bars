@@ -404,8 +404,8 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
       }
 
       final smsResult = await SmsPaymentService.instance.sendPayment(
-        // Same id as the queued offline transaction: lets the server settle
-        // the payment once even if both the SMS and the later sync arrive.
+        // Same id as the queued offline transaction: notify SMS and later
+        // sync share it; only sync credits the receiver.
         txId: result['transaction'].txId.toString(),
         senderId: senderId,
         receiverId: widget.receiverId,
@@ -415,11 +415,9 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
           ? 'SMS SENT: ${smsResult.payload}'
           : 'SMS FAILED: ${smsResult.message}');
       if (!smsResult.success && mounted) {
-        // Payment is saved on the phone and will sync when online; tell the
-        // user the receiver won't be paid by SMS.
         AppSnack.show(
           context,
-          '${smsResult.message} It will be paid when you are back online.',
+          '${smsResult.message} The receiver was not notified. It will credit when you are back online.',
           type: AppSnackType.info,
         );
       }
@@ -831,8 +829,8 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
                     style: _t(15, FontWeight.w600, z.textPrimary, height: 22)),
                 TextSpan(
                   text: amount > 0
-                      ? 'It’ll be saved on your phone and sent when you reconnect. ${_fmt(amount)} will be held until then.'
-                      : 'It’ll be saved on your phone and sent when you reconnect.',
+                      ? 'The receiver can be notified by SMS. ${_fmt(amount)} is held on this phone until you reconnect and the payment syncs.'
+                      : 'The receiver can be notified by SMS. Money moves when you reconnect.',
                   style: _t(15, FontWeight.w400, z.textSecondary, height: 22),
                 ),
               ]),

@@ -19,7 +19,7 @@ Future<void> initSmsListenerService() async {
   const androidChannel = AndroidNotificationChannel(
     _notifChannelId,
     _notifChannelName,
-    description: 'Listens for incoming payment confirmations',
+    description: 'Listens for incoming payment notifications',
     importance: Importance.low,
   );
   await notifPlugin
@@ -33,7 +33,7 @@ Future<void> initSmsListenerService() async {
       isForegroundMode: true,
       notificationChannelId: _notifChannelId,
       initialNotificationTitle: 'OfflinePay',
-      initialNotificationContent: 'Listening for payment confirmations...',
+      initialNotificationContent: 'Listening for payment notifications...',
       foregroundServiceNotificationId: 888,
     ),
     iosConfiguration: IosConfiguration(
@@ -70,19 +70,20 @@ Future<void> _onServiceStart(ServiceInstance service) async {
       final body = message.body ?? '';
       final from = message.address ?? '';
 
-      if (_isConfirmationSms(from, body)) {
-        final parsed = _parseConfirmation(body);
+      if (_isPendingNotifySms(from, body)) {
+        final parsed = _parsePendingNotify(body);
         if (parsed != null) {
           final amount = parsed['amount'] as String;
           final sender = parsed['sender'] as String;
-          final announcement = 'Payment received. Rupees $amount. From $sender.';
+          final announcement =
+              'A payment of rupees $amount from $sender has been initiated. It is not credited yet.';
 
           await tts.speak(announcement);
 
           if (service is AndroidServiceInstance) {
             service.setForegroundNotificationInfo(
-              title: 'Payment Received ✓',
-              content: '₹$amount from $sender',
+              title: 'Payment initiated',
+              content: '₹$amount from $sender — not credited yet',
             );
           }
 
@@ -93,14 +94,14 @@ Future<void> _onServiceStart(ServiceInstance service) async {
         }
       }
     },
-    listenInBackground: false,
+    listenInBackground: true,
   );
 
   Timer.periodic(const Duration(seconds: 30), (_) {
     if (service is AndroidServiceInstance) {
       service.setForegroundNotificationInfo(
         title: 'OfflinePay',
-        content: 'Listening for payment confirmations...',
+        content: 'Listening for payment notifications...',
       );
     }
   });
@@ -116,19 +117,21 @@ Future<void> _configureTts(FlutterTts tts) async {
   await tts.setPitch(1.0);
 }
 
-bool _isConfirmationSms(String from, String body) {
+bool _isPendingNotifySms(String from, String body) {
   return from.contains(kGatewayNumber.replaceAll('+', '')) &&
-      body.startsWith('PAY_CONFIRM#');
+      body.startsWith('PAY_PENDING#');
 }
 
-Map<String, String>? _parseConfirmation(String body) {
+/// PAY_PENDING#txId#amount#senderName — notify only; not a credit.
+Map<String, String>? _parsePendingNotify(String body) {
   try {
     final parts = body.trim().split('#');
-    if (parts.length < 3) return null;
-    if (parts[0] != 'PAY_CONFIRM') return null;
+    if (parts.length < 4) return null;
+    if (parts[0] != 'PAY_PENDING') return null;
     return {
-      'amount': parts[1],
-      'sender': parts[2],
+      'txId': parts[1],
+      'amount': parts[2],
+      'sender': parts.sublist(3).join('#'),
     };
   } catch (_) {
     return null;

@@ -14,10 +14,9 @@ const BACKEND_URL = process.env.BACKEND_API_URL;
 const BACKEND_KEY = process.env.BACKEND_API_KEY;
 const PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL;
 const GATEWAY_NUMBER = process.env.GATEWAY_NUMBER || process.env.TWILIO_PHONE_NUMBER;
-// A payment SMS is accepted if its timestamp is within this many seconds of
-// now. Double-settlement is prevented by the txId in the database, not by
-// this window, so it can be generous enough to survive slow SMS delivery.
 const SMS_MAX_AGE_SECONDS = parseInt(process.env.SMS_MAX_AGE_SECONDS || '600', 10);
+const UNVERIFIED_MAX_PER_FROM = parseInt(process.env.UNVERIFIED_SMS_MAX_PER_FROM || '3', 10);
+const UNVERIFIED_WINDOW_SECONDS = parseInt(process.env.UNVERIFIED_SMS_WINDOW_SECONDS || '600', 10);
 
 if (!PUBLIC_BASE_URL) {
   console.error('FATAL: PUBLIC_BASE_URL is not set — Twilio signature verification cannot work without it.');
@@ -26,31 +25,35 @@ if (!PUBLIC_BASE_URL) {
 
 const twilioClient = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
 
-// ─── Redis-backed nonce store (replaces in-memory Set) ────────
 const redis = new Redis(process.env.REDIS_URL);
 redis.on('error', (err) => console.error('[REDIS ERROR]', err.message));
 
+const backendHeaders = { 'x-api-key': BACKEND_KEY };
+
 /**
- * Atomically claims a nonce. Returns true if this is the first time we've
- * seen it (caller should proceed), false if it's a duplicate (caller should
- * reject). SET ... NX is atomic at the Redis level, so two near-simultaneous
- * webhook deliveries for the same nonce cannot both succeed.
+ * Atomically claims a txId for a verified notify. Prevents duplicate
+ * PAY_PENDING texts; does not move money.
  */
-async function claimNonce(nonce) {
-  const key = `sms:nonce:${nonce}`;
-  const result = await redis.set(key, '1', 'EX', 300, 'NX'); // 5 min TTL
+async function claimNotify(txId) {
+  const result = await redis.set(`sms:notify:${txId}`, '1', 'EX', 86400, 'NX');
   return result === 'OK';
 }
 
-async function releaseNonce(nonce) {
+async function releaseNotify(txId) {
   try {
-    await redis.del(`sms:nonce:${nonce}`);
+    await redis.del(`sms:notify:${txId}`);
   } catch (err) {
-    console.error('[NONCE RELEASE ERROR]', err.message);
+    console.error('[NOTIFY RELEASE ERROR]', err.message);
   }
 }
 
-// ─── Twilio signature verification middleware ─────────────────
+async function allowUnverifiedReply(fromPhone) {
+  const key = `sms:unverified:${fromPhone}`;
+  const count = await redis.incr(key);
+  if (count === 1) await redis.expire(key, UNVERIFIED_WINDOW_SECONDS);
+  return count <= UNVERIFIED_MAX_PER_FROM;
+}
+
 function verifyTwilioSignature(req, res, next) {
   const signature = req.headers['x-twilio-signature'];
   const url = `${PUBLIC_BASE_URL}${req.originalUrl}`;
@@ -66,14 +69,20 @@ function verifyTwilioSignature(req, res, next) {
   next();
 }
 
-// ─── Main SMS webhook ─────────────────────────────────────────
+function sanitizeSmsField(value) {
+  return String(value ?? '')
+    .replace(/#/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 80);
+}
+
 app.post('/sms/incoming', verifyTwilioSignature, async (req, res) => {
-  const from = req.body.From || '';   // sender's phone number
+  const from = req.body.From || '';
   const body = (req.body.Body || '').trim();
 
   console.log(`[SMS] From: ${from} | Body: ${body}`);
 
-  // Only process PAY# messages
   if (!body.startsWith('PAY#')) {
     return res.status(200).send('<Response></Response>');
   }
@@ -81,18 +90,38 @@ app.post('/sms/incoming', verifyTwilioSignature, async (req, res) => {
   try {
     const result = await processPaymentSms(from, body);
 
-    if (result.success) {
-      // Send confirmation to receiver (the money is already in their account
-      // even if they have no phone registered)
+    if (result.kind === 'verified') {
       if (result.receiverPhone) {
-        await sendSms(result.receiverPhone, `PAY_CONFIRM#${result.amount}#${result.senderName}`);
+        await sendSms(
+          result.receiverPhone,
+          `PAY_PENDING#${result.txId}#${result.amount}#${sanitizeSmsField(result.senderName)}`
+        );
       }
-      // Send receipt to sender
-      await sendSms(from, `RECEIPT#Payment of Rs.${result.amount} sent to ${result.receiverName} successfully.`);
-      console.log(`[OK] Payment processed: ${result.amount} from ${result.senderName} to ${result.receiverName}`);
+      await sendSms(
+        from,
+        `RECEIPT#Offline payment of Rs.${result.amount} to ${sanitizeSmsField(result.receiverName)} was notified. Money moves when you reconnect and the app syncs.`
+      );
+      console.log(`[OK] Pending notify: ${result.amount} ${result.senderName} → ${result.receiverName}`);
+    } else if (result.kind === 'duplicate_notify') {
+      await sendSms(from, 'RECEIPT#This payment was already notified. No money has moved yet.');
+    } else if (result.kind === 'expired') {
+      await sendSms(from, 'FAILED#Payment expired. Please retry.');
+    } else if (result.kind === 'unverified') {
+      let allowed = false;
+      try {
+        allowed = await allowUnverifiedReply(from);
+      } catch (err) {
+        console.error('[UNVERIFIED RATE LIMIT ERROR]', err.message);
+      }
+      if (allowed) {
+        await sendSms(
+          from,
+          'UNVERIFIED#We could not verify this payment. Nobody else was notified as verified. No money was moved.'
+        );
+      }
+      console.log(`[UNVERIFIED] ${result.reason || 'signature'} from ${from}`);
     } else {
-      // Notify sender of failure
-      await sendSms(from, `FAILED#${result.error}`);
+      await sendSms(from, `FAILED#${result.error || 'Could not notify receiver.'}`);
       console.log(`[FAIL] ${result.error}`);
     }
   } catch (err) {
@@ -100,56 +129,52 @@ app.post('/sms/incoming', verifyTwilioSignature, async (req, res) => {
     await sendSms(from, 'FAILED#Server error. Please try again.');
   }
 
-  // Always respond 200 to Twilio
   res.status(200).send('<Response></Response>');
 });
 
-// ─── Core payment processor ───────────────────────────────────
+async function fetchNotifyInfo(userId) {
+  const res = await axios.get(`${BACKEND_URL}/users/${encodeURIComponent(userId)}/notify-info`, {
+    headers: backendHeaders,
+  });
+  return res.data;
+}
+
 async function processPaymentSms(fromPhone, smsBody) {
-  // 1. Parse payload: PAY#txId#senderId#receiverId#amount#timestamp#hmac
-  //    txId is generated on the sender's device and is the idempotency key
-  //    shared with the app's own sync, so a payment is settled exactly once
-  //    however many times / over however many channels it is reported.
   const parts = smsBody.split('#');
   if (parts.length === 6) {
-    // Old app versions (no txId) cannot be settled safely.
-    return { success: false, error: 'Please update the app and retry.' };
+    return { kind: 'unverified', reason: 'legacy_payload' };
   }
-  if (parts.length !== 7) return { success: false, error: 'Invalid payment format.' };
+  if (parts.length !== 7) return { kind: 'unverified', reason: 'invalid_format' };
 
   const [, txId, senderId, receiverId, amountStr, timestampStr, receivedHmac] = parts;
   const amount = parseFloat(amountStr);
   const timestamp = parseInt(timestampStr, 10);
 
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(txId || '')) return { success: false, error: 'Invalid payment format.' };
-  if (!senderId || !receiverId) return { success: false, error: 'Invalid payment format.' };
-  if (senderId === receiverId) return { success: false, error: 'Cannot pay yourself.' };
-  if (isNaN(amount) || amount <= 0) return { success: false, error: 'Invalid amount.' };
-  if (isNaN(timestamp)) return { success: false, error: 'Invalid payment format.' };
+  if (!/^[A-Za-z0-9_-]{1,100}$/.test(txId || '')) return { kind: 'unverified', reason: 'invalid_txid' };
+  if (!senderId || !receiverId) return { kind: 'unverified', reason: 'invalid_ids' };
+  if (senderId === receiverId) return { kind: 'fail', error: 'Cannot pay yourself.' };
+  if (isNaN(amount) || amount <= 0) return { kind: 'unverified', reason: 'invalid_amount' };
+  if (isNaN(timestamp)) return { kind: 'unverified', reason: 'invalid_timestamp' };
 
-  // 2. Freshness check
   const now = Math.floor(Date.now() / 1000);
   if (Math.abs(now - timestamp) > SMS_MAX_AGE_SECONDS) {
-    return { success: false, error: 'Payment expired. Please retry.' };
+    return { kind: 'expired' };
   }
 
-  // 3. Fetch sender's secret key from backend
   let senderSecretKey;
   try {
     const keyRes = await axios.get(`${BACKEND_URL}/users/${encodeURIComponent(senderId)}/sms-key`, {
-      headers: { 'x-api-key': BACKEND_KEY },
+      headers: backendHeaders,
     });
     senderSecretKey = keyRes.data.secretKey;
   } catch {
-    return { success: false, error: 'Could not verify sender identity.' };
+    return { kind: 'unverified', reason: 'missing_key' };
   }
 
   if (!senderSecretKey) {
-    return { success: false, error: 'Could not verify sender identity.' };
+    return { kind: 'unverified', reason: 'missing_key' };
   }
 
-  // 4. Verify HMAC (32 hex chars = 128 bits, constant-time compare).
-  //    The Dart signer must use the same raw string and .substring(0, 32).
   const raw = `${txId}:${senderId}:${receiverId}:${amountStr}:${timestampStr}`;
   const expectedHmac = crypto
     .createHmac('sha256', senderSecretKey)
@@ -165,57 +190,47 @@ async function processPaymentSms(fromPhone, smsBody) {
     crypto.timingSafeEqual(expectedBuf, receivedBuf);
 
   if (!hmacValid) {
-    return { success: false, error: 'Invalid signature. Payment rejected.' };
+    return { kind: 'unverified', reason: 'bad_hmac' };
   }
 
-  // 5. Duplicate-delivery guard. Claimed only AFTER the signature is
-  //    verified (so junk can't burn nonces) and released if the backend call
-  //    fails, so a legitimate retry isn't rejected as a "duplicate".
-  //    Fail closed if Redis is down. Correctness does not depend on this:
-  //    the backend rejects a repeated txId with duplicate: true.
-  const nonce = txId;
-  let nonceIsNew;
+  let notifyIsNew;
   try {
-    nonceIsNew = await claimNonce(nonce);
+    notifyIsNew = await claimNotify(txId);
   } catch (err) {
-    console.error('[NONCE STORE ERROR]', err.message);
-    return { success: false, error: 'Server temporarily unavailable. Please retry.' };
+    console.error('[NOTIFY STORE ERROR]', err.message);
+    return { kind: 'fail', error: 'Server temporarily unavailable. Please retry.' };
   }
-  if (!nonceIsNew) {
-    return { success: false, error: 'Duplicate transaction detected.' };
+  if (!notifyIsNew) {
+    return { kind: 'duplicate_notify' };
   }
 
-  // 6. Call backend to settle from the sender's OFFLINE wallet
-  let transferRes;
+  let senderInfo;
+  let receiverInfo;
   try {
-    transferRes = await axios.post(
-      `${BACKEND_URL}/wallet/sms-transfer`,
-      // timestamp (ms) lets the backend enforce the 48h validity window
-      { txId, senderId, receiverId, amount: amountStr, timestamp: timestamp * 1000 },
-      { headers: { 'x-api-key': BACKEND_KEY } }
-    );
-  } catch (err) {
-    await releaseNonce(nonce);
-    const msg = err.response?.data?.message || 'Transfer failed.';
-    return { success: false, error: msg };
+    [senderInfo, receiverInfo] = await Promise.all([
+      fetchNotifyInfo(senderId),
+      fetchNotifyInfo(receiverId),
+    ]);
+  } catch {
+    await releaseNotify(txId);
+    return { kind: 'fail', error: 'Could not look up users.' };
   }
 
-  if (!transferRes.data.success) {
-    await releaseNonce(nonce);
-    return { success: false, error: transferRes.data.message || 'Transfer failed.' };
+  if (!receiverInfo?.success) {
+    await releaseNotify(txId);
+    return { kind: 'fail', error: 'Receiver not found.' };
   }
 
   return {
-    success: true,
-    duplicate: !!transferRes.data.duplicate,
+    kind: 'verified',
+    txId,
     amount: amount.toFixed(2),
-    senderName: transferRes.data.senderName,
-    receiverName: transferRes.data.receiverName,
-    receiverPhone: transferRes.data.receiverPhone,
+    senderName: senderInfo?.name ?? 'A ZeroBars user',
+    receiverName: receiverInfo?.name ?? 'the receiver',
+    receiverPhone: receiverInfo?.phone ?? null,
   };
 }
 
-// ─── SMS sender helper ────────────────────────────────────────
 async function sendSms(to, message) {
   try {
     await twilioClient.messages.create({
@@ -229,7 +244,6 @@ async function sendSms(to, message) {
   }
 }
 
-// ─── Health check ─────────────────────────────────────────────
 app.get('/health', async (_, res) => {
   let redisOk = true;
   try {
@@ -240,10 +254,9 @@ app.get('/health', async (_, res) => {
   res.json({ status: redisOk ? 'ok' : 'degraded', gateway: GATEWAY_NUMBER, redis: redisOk });
 });
 
-// ─── Start ────────────────────────────────────────────────────
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
   console.log(`OfflinePay SMS Gateway running on port ${PORT}`);
   console.log(`Gateway number: ${GATEWAY_NUMBER}`);
-  console.log(`Twilio webhook URL: POST /sms/incoming`);
+  console.log(`Twilio webhook URL: POST /sms/incoming (notify only; wallets settle on app sync)`);
 });

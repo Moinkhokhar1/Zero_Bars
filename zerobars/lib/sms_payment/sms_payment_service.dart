@@ -24,8 +24,8 @@ class SmsPaymentService {
     return status.isGranted;
   }
 
-  /// Sends an offline payment SMS to the gateway and waits for the real
-  /// Android send status (SENT), instead of assuming success.
+  /// Sends an offline payment SMS to the gateway (notify only). Wallets
+  /// settle later on /sync/transactions. Waits for Android SENT status.
   Future<SmsSendResult> sendPayment({
     required String txId,
     required String senderId,
