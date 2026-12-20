@@ -1,15 +1,15 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const crypto = require("crypto");
 const { fake, reset, addUser, tokenFor, walletOf } = require("./helpers/setup");
 const { withServer } = require("./helpers/http");
+const { makeSigned } = require("./helpers/signing");
+const signed = makeSigned({ amount: 10, nonce: 4242 });
 
 const HOUR = 60 * 60 * 1000;
 const gw = { "x-api-key": "test-gateway-key" };
 
 test.beforeEach(() => {
   reset();
-  process.env.OFFLINE_TX_SECRET = "test-offline-secret";
   delete process.env.OFFLINE_TX_MAX_AGE_HOURS;
 });
 
@@ -19,12 +19,6 @@ const seed = () => {
   addUser("bob", { balance: 0, phone: "+919000000001" });
 };
 
-function signed(fields, secret = process.env.OFFLINE_TX_SECRET) {
-  const tx = { txId: "tx-1", sender: "alice", receiver: "bob", amount: 10, timestamp: Date.now() - 60_000, nonce: 4242, status: "pending", ...fields };
-  const payload = { txId: tx.txId, sender: tx.sender, receiver: tx.receiver, amount: tx.amount, timestamp: tx.timestamp, nonce: tx.nonce, status: tx.status, synced: false };
-  tx.signature = crypto.createHash("sha256").update(JSON.stringify(payload) + secret).digest("hex");
-  return tx;
-}
 const appSync = (call, user, transactions) => call("POST", "/api/sync/transactions", { token: tokenFor(user), body: { transactions } });
 const release = (call, user = "alice") => call("POST", "/api/wallet/offline-wallet/release", { token: tokenFor(user), body: {} });
 const cancel = (call, user = "alice") => call("DELETE", "/api/wallet/offline-wallet/release", { token: tokenFor(user) });

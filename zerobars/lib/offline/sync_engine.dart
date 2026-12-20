@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import '../providers/auth_provider.dart';
 import '../services/api_service.dart';
 import '../services/storage_service.dart';
+import '../services/key_management_service.dart';
 import 'tx_signing.dart';
 import 'wallet_engine.dart';
 
@@ -70,13 +71,33 @@ class SyncEngine {
         return {"success": false, "message": "No pending transactions"};
       }
 
-      // Re-sign with the server-compatible SHA256 scheme so older pending
-      // txs (e.g. signed with Ed25519) can still sync after a client update.
-      final resignedTransactions = transactions.map((tx) {
+      // The server verifies each payment against the sender's registered
+      // public key, so make sure it has ours before sending anything.
+      final keyRegistered =
+          await KeyManagementService.instance.registerWithServer(force: true);
+      if (!keyRegistered) {
+        return {"success": false, "message": "Could not register device key"};
+      }
+
+      // Payments queued before the Ed25519 upgrade carry an old shared-secret
+      // signature the server now rejects. Sign those once with the device key;
+      // anything already signed with Ed25519 is sent exactly as stored and is
+      // never re-signed.
+      final resignedTransactions = <Map<String, dynamic>>[];
+      for (final tx in transactions) {
         final map = Map<String, dynamic>.from(tx as Map);
-        map['signature'] = signTransaction(map);
-        return map;
-      }).toList();
+        if (isLegacySignature(map['signature'] as String?)) {
+          map['signature'] = await signOfflineTransaction(
+            txId: map['txId'] as String,
+            sender: map['sender'].toString(),
+            receiver: map['receiver'].toString(),
+            amount: map['amount'] as num,
+            timestamp: map['timestamp'] as int,
+            nonce: map['nonce'] as int,
+          );
+        }
+        resignedTransactions.add(map);
+      }
 
       await StorageService.setItem(storageKey, jsonEncode(resignedTransactions));
 

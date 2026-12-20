@@ -1,21 +1,22 @@
 import 'dart:convert';
-import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
-/// Generates and manages a per-device Ed25519 key pair used to sign
-/// offline transactions.
+import 'api_service.dart';
+
+/// Generates and manages this device's Ed25519 key pair, used to sign offline
+/// payments.
 ///
-/// The PRIVATE key never leaves the device and is stored only in
-/// hardware-backed secure storage (Android Keystore / iOS Keychain
-/// via flutter_secure_storage). Only the PUBLIC key is ever sent to
-/// the server — at registration time, and again bound to each device
-/// if you support multiple devices per user.
+/// The PRIVATE key (a 32-byte seed) never leaves the device and is stored only
+/// in secure storage (Android Keystore-backed / iOS Keychain). Only the PUBLIC
+/// key is sent to the server, via POST /auth/device-key, and the server
+/// verifies every offline transaction against the sender's public key.
 ///
-/// This replaces a shared static secret (which every device knows and
-/// which can be extracted from the app binary or debug logs) with a
-/// scheme where forging a signature "as" another user is not possible
-/// without their private key.
+/// Limitation: the server stores ONE public key per user. If the same account
+/// is used on two phones, whichever registered last wins and payments queued
+/// on the other phone are rejected as invalid_signature. Supporting several
+/// devices per user needs a device-keys table on the server.
 class KeyManagementService {
   KeyManagementService._();
   static final KeyManagementService instance = KeyManagementService._();
@@ -25,62 +26,44 @@ class KeyManagementService {
   );
 
   static const _privateKeyStorageKey = 'device_signing_private_key';
-  static const _publicKeyStorageKey = 'device_signing_public_key';
 
   final _algorithm = Ed25519();
   SimpleKeyPair? _cachedKeyPair;
+  Future<SimpleKeyPair>? _loading;
+  bool _registered = false;
 
-  /// Call once at app startup (e.g. after login) to ensure a key pair
-  /// exists for this device. Idempotent — if a key pair already
-  /// exists it is reused, never regenerated silently (regenerating
-  /// would invalidate the device's ability to be recognized by the
-  /// server without re-registering the new public key).
-  Future<SimpleKeyPair> ensureKeyPair() async {
-    if (_cachedKeyPair != null) return _cachedKeyPair!;
-
-    final existingPrivate = await _storage.read(key: _privateKeyStorageKey);
-    if (existingPrivate != null) {
-      final bytes = base64Decode(existingPrivate);
-      final publicBytes = base64Decode(
-        (await _storage.read(key: _publicKeyStorageKey))!,
-      );
-      _cachedKeyPair = SimpleKeyPairData(
-        bytes,
-        publicKey: SimplePublicKey(publicBytes, type: KeyPairType.ed25519),
-        type: KeyPairType.ed25519,
-      );
-      return _cachedKeyPair!;
-    }
-
-    final newKeyPair = await _algorithm.newKeyPair();
-    final privateBytes = await newKeyPair.extractPrivateKeyBytes();
-    final publicKey = await newKeyPair.extractPublicKey();
-
-    await _storage.write(
-      key: _privateKeyStorageKey,
-      value: base64Encode(privateBytes),
-    );
-    await _storage.write(
-      key: _publicKeyStorageKey,
-      value: base64Encode(publicKey.bytes),
-    );
-
-    _cachedKeyPair = newKeyPair;
-    return newKeyPair;
+  /// Returns this device's key pair, creating and saving it on first use.
+  /// Concurrent callers share one load, so two racing callers can never each
+  /// generate (and overwrite) a different key.
+  Future<SimpleKeyPair> ensureKeyPair() {
+    final cached = _cachedKeyPair;
+    if (cached != null) return Future.value(cached);
+    return _loading ??= _loadOrCreate().whenComplete(() => _loading = null);
   }
 
-  /// Returns the base64-encoded public key to register with the
-  /// server (POST /auth/device-keys or similar, tied to the
-  /// authenticated user + device ID).
+  Future<SimpleKeyPair> _loadOrCreate() async {
+    final existing = await _storage.read(key: _privateKeyStorageKey);
+    if (existing != null) {
+      // Rebuild from the seed: this derives the public key as well, so there is
+      // no second stored value that could go missing.
+      final pair = await _algorithm.newKeyPairFromSeed(base64Decode(existing));
+      return _cachedKeyPair = pair;
+    }
+
+    final pair = await _algorithm.newKeyPair();
+    final seed = await pair.extractPrivateKeyBytes();
+    await _storage.write(key: _privateKeyStorageKey, value: base64Encode(seed));
+    return _cachedKeyPair = pair;
+  }
+
+  /// Base64 raw public key (32 bytes) to register with the server.
   Future<String> getPublicKeyBase64() async {
     final keyPair = await ensureKeyPair();
     final publicKey = await keyPair.extractPublicKey();
     return base64Encode(publicKey.bytes);
   }
 
-  /// Signs a payload string, returning a base64-encoded signature.
-  /// The server verifies this against the device's registered public
-  /// key — it never needs, and never receives, the private key.
+  /// Signs [payload] (UTF-8) and returns the base64 signature.
   Future<String> sign(String payload) async {
     final keyPair = await ensureKeyPair();
     final signature = await _algorithm.sign(
@@ -90,15 +73,25 @@ class KeyManagementService {
     return base64Encode(signature.bytes);
   }
 
-  /// Local-only verification helper (useful for tests / sanity checks).
-  /// The authoritative verification must always happen server-side.
-  Future<bool> verify(String payload, String signatureBase64) async {
-    final keyPair = await ensureKeyPair();
-    final publicKey = await keyPair.extractPublicKey();
-    final signature = Signature(
-      base64Decode(signatureBase64),
-      publicKey: publicKey,
-    );
-    return _algorithm.verify(utf8.encode(payload), signature: signature);
+  /// Tells the server this device's public key. Idempotent. Without it the
+  /// server cannot verify this user's offline payments (status no_public_key),
+  /// so it is called after login/wallet refresh and before every sync.
+  /// Returns true once the server has the key.
+  Future<bool> registerWithServer({bool force = false}) async {
+    if (_registered && !force) return true;
+    try {
+      final response = await ApiService.instance.post(
+        '/auth/device-key',
+        data: {'publicKey': await getPublicKeyBase64()},
+      );
+      _registered = response.data['success'] == true;
+      return _registered;
+    } catch (e) {
+      debugPrint('DEVICE KEY REGISTRATION FAILED: $e');
+      return false;
+    }
   }
+
+  /// Call on logout so the next account on this phone registers the key too.
+  void resetRegistration() => _registered = false;
 }

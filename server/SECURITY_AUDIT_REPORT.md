@@ -1,5 +1,11 @@
 # Security Audit & Hardening Report — NextPay Backend
 
+> **Update: R1 / C1 (shared-secret signatures) is fixed.** Offline payments are now signed with a per-user
+> Ed25519 key on the device and verified against the sender's registered public key (`User.public_key`,
+> `POST /api/auth/device-key`). `OFFLINE_TX_SECRET` no longer exists, so the notes below that tell you to set
+> it (summary item 5, the pre-deploy checklist, the sync row of the behaviour-changes table) are obsolete, and
+> the forgery test is now a normal passing test. Everything else in this report is unchanged.
+
 **Scope:** full backend source (`src/`, `prisma/`, `package.json`, config files) of `server.zip`
 **Stack (unchanged):** Node.js, Express 5, Prisma 6, PostgreSQL, bcrypt, JWT, Twilio
 **Prisma schema and migrations:** untouched (verified byte-identical to the upload)

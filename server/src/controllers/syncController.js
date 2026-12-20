@@ -1,37 +1,11 @@
-const crypto = require("crypto");
 const prisma = require("../config/db");
 const logger = require("../utils/logger");
 const { parseAmount } = require("../utils/money");
 const { settleOffline, toTimestampMs } = require("../services/offlineSettlement");
+const { buildSigningMessage, verifyOfflineSignature } = require("../utils/offlineSignature");
 
 const MAX_BATCH_SIZE = 200;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/;
-
-/**
- * Signature scheme shared with the mobile client (unchanged so existing
- * clients keep working): SHA-256 over the JSON payload followed by the
- * shared secret, hex encoded.
- */
-function expectedSignature(tx, secret) {
-  const payload = {
-    txId: tx.txId,
-    sender: tx.sender,
-    receiver: tx.receiver,
-    amount: tx.amount,
-    timestamp: tx.timestamp,
-    nonce: tx.nonce,
-    status: tx.status,
-    synced: false,
-  };
-  return crypto.createHash("sha256").update(JSON.stringify(payload) + secret, "utf8").digest("hex");
-}
-
-function signatureMatches(expectedHex, provided) {
-  if (typeof provided !== "string") return false;
-  const a = Buffer.from(expectedHex, "utf8");
-  const b = Buffer.from(provided, "utf8");
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
-}
 
 function toNonce(value) {
   if (typeof value !== "string" && typeof value !== "number") return null;
@@ -43,11 +17,12 @@ function toNonce(value) {
 }
 
 /**
- * Validates and authenticates one offline transaction submitted by the app,
+ * Validates and authenticates one offline transaction submitted by the app
+ * (Ed25519 signature checked against the sender's registered public key),
  * then settles it through settleOffline(). SMS never settles. Returns the
  * status string reported to the client.
  */
-async function settle(tx, userId, secret, alreadySynced) {
+async function settle(tx, userId, publicKeys, alreadySynced) {
   if (!tx || typeof tx !== "object") return "invalid_transaction";
   if (typeof tx.txId !== "string" || !ID_PATTERN.test(tx.txId)) return "invalid_transaction";
   if (!ID_PATTERN.test(String(tx.sender)) || !ID_PATTERN.test(String(tx.receiver))) {
@@ -62,13 +37,25 @@ async function settle(tx, userId, secret, alreadySynced) {
 
   if (alreadySynced.has(tx.txId)) return "duplicate";
 
-  if (!signatureMatches(expectedSignature(tx, secret), tx.signature)) return "invalid_signature";
-
   const parsed = parseAmount(tx.amount);
   const nonce = toNonce(tx.nonce);
   const timestampMs = toTimestampMs(tx.timestamp);
   if (parsed.error || nonce === null || timestampMs === null) return "invalid_transaction";
   const { amount } = parsed;
+
+  // The signature must verify against the SENDER's registered public key, no
+  // matter who submits the transaction. A receiver cannot sign for someone else.
+  const publicKey = publicKeys.get(tx.sender);
+  if (!publicKey) return "no_public_key";
+  const message = buildSigningMessage({
+    txId: tx.txId,
+    sender: tx.sender,
+    receiver: tx.receiver,
+    amount,
+    timestampMs,
+    nonce,
+  });
+  if (!verifyOfflineSignature(publicKey, message, tx.signature)) return "invalid_signature";
 
   return settleOffline({
     txId: tx.txId,
@@ -82,12 +69,6 @@ async function settle(tx, userId, secret, alreadySynced) {
 }
 
 const syncTransactions = async (req, res) => {
-  const secret = process.env.OFFLINE_TX_SECRET;
-  if (!secret) {
-    logger.error("OFFLINE_TX_SECRET is not configured; refusing to sync");
-    return res.status(503).json({ message: "Sync is temporarily unavailable" });
-  }
-
   const transactions = req.body?.transactions;
   if (!Array.isArray(transactions) || transactions.length > MAX_BATCH_SIZE) {
     return res
@@ -106,9 +87,23 @@ const syncTransactions = async (req, res) => {
     });
     const alreadySynced = new Set(existing.map((row) => row.id));
 
+    // One query for every sender's registered public key.
+    const senderIds = [
+      ...new Set(
+        transactions
+          .map((tx) => tx?.sender)
+          .filter((id) => typeof id === "string" && ID_PATTERN.test(id))
+      ),
+    ];
+    const senders = await prisma.user.findMany({
+      where: { id: { in: senderIds } },
+      select: { id: true, public_key: true },
+    });
+    const publicKeys = new Map(senders.filter((u) => u.public_key).map((u) => [u.id, u.public_key]));
+
     const results = [];
     for (const tx of transactions) {
-      const status = await settle(tx, req.user.id, secret, alreadySynced);
+      const status = await settle(tx, req.user.id, publicKeys, alreadySynced);
       results.push({ txId: tx?.txId, status });
     }
 

@@ -3,7 +3,6 @@ const path = require("path");
 const { createFake } = require("./fakePrisma");
 
 process.env.JWT_SECRET = "test-jwt-secret-that-is-long-enough-1234567890";
-process.env.OFFLINE_TX_SECRET = "test-offline-secret";
 process.env.BACKEND_API_KEY = "test-gateway-key";
 delete process.env.NODE_ENV;
 delete process.env.TWILIO_ACCOUNT_SID;
@@ -16,6 +15,7 @@ require.cache[dbPath] = { id: dbPath, filename: dbPath, loaded: true, exports: f
 
 const jwt = require("jsonwebtoken");
 const { D } = require("./fakePrisma");
+const { keyPairFor } = require("./signing");
 
 function reset() {
   for (const key of Object.keys(fake._db)) fake._db[key] = [];
@@ -25,7 +25,7 @@ function reset() {
 }
 
 function addUser(id, { phone, balance = 0, offline = 0, locked = 0, email = `${id}@example.com`, password = "x" } = {}) {
-  fake._db.users.push({ id, name: `User ${id}`, email, password, phone: phone ?? null, sms_secret_key: "secret-key-for-" + id, created_at: new Date() });
+  fake._db.users.push({ id, name: `User ${id}`, email, password, phone: phone ?? null, sms_secret_key: "secret-key-for-" + id, public_key: keyPairFor(id).publicKeyBase64, created_at: new Date() });
   fake._db.wallets.push({ id: `w-${id}`, user_id: id, balance: D(balance), locked_balance: D(locked), offline_balance: D(offline), offline_release_requested_at: null, updated_at: new Date() });
 }
 

@@ -113,11 +113,12 @@ test("startup validation: missing required env fails fast; weak/absent optional 
     assert.throws(() => validateEnv(log), /JWT_SECRET/);
     process.env.JWT_SECRET = "short";
     process.env.DATABASE_URL = "postgresql://x";
-    delete process.env.OFFLINE_TX_SECRET;
     validateEnv(log);
     assert.ok(warns.some((w) => /JWT_SECRET/.test(w)));
+    // No shared signing secret exists any more, so production needs none.
     process.env.NODE_ENV = "production";
-    assert.throws(() => validateEnv(log), /OFFLINE_TX_SECRET/);
+    assert.doesNotThrow(() => validateEnv(log));
+    assert.ok(!warns.some((w) => /OFFLINE_TX_SECRET/.test(w)));
   } finally {
     for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
     Object.assign(process.env, saved);

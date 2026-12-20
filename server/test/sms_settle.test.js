@@ -1,12 +1,12 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const crypto = require("crypto");
 const { fake, reset, addUser, tokenFor, walletOf } = require("./helpers/setup");
 const { withServer } = require("./helpers/http");
+const { makeSigned } = require("./helpers/signing");
+const signed = makeSigned({ txId: "tx-sms-1", amount: 10, nonce: 777 });
 
 test.beforeEach(() => {
   reset();
-  process.env.OFFLINE_TX_SECRET = "test-offline-secret";
 });
 
 const gw = { "x-api-key": "test-gateway-key" };
@@ -17,12 +17,6 @@ const seed = () => {
   addUser("mallory", { balance: 0 });
 };
 
-function signed(fields, secret = process.env.OFFLINE_TX_SECRET) {
-  const tx = { txId: "tx-sms-1", sender: "alice", receiver: "bob", amount: 10, timestamp: Date.now() - 60_000, nonce: 777, status: "pending", ...fields };
-  const payload = { txId: tx.txId, sender: tx.sender, receiver: tx.receiver, amount: tx.amount, timestamp: tx.timestamp, nonce: tx.nonce, status: tx.status, synced: false };
-  tx.signature = crypto.createHash("sha256").update(JSON.stringify(payload) + secret).digest("hex");
-  return tx;
-}
 const appSync = (call, user, transactions) =>
   call("POST", "/api/sync/transactions", { token: tokenFor(user), body: { transactions } });
 

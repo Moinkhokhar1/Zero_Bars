@@ -10,8 +10,8 @@ import '../services/storage_service.dart';
 import 'tx_signing.dart';
 import 'wallet_engine.dart';
 
-/// Mirrors offline/transactionEngine.js — SHA256 signing must match
-/// server/src/controllers/syncController.js exactly.
+/// Creates offline transactions and signs them with this device's Ed25519 key
+/// (see tx_signing.dart); the server verifies against the sender's public key.
 ///
 /// IMPORTANT: the offline_balance/lock check in WalletEngine is a
 /// client-side UX guard only. The server MUST independently re-derive
@@ -95,23 +95,16 @@ class TransactionEngine {
         synced: false,
       );
 
-      final payloadMap = buildSigningPayload(
+      final signature = await signOfflineTransaction(
         txId: transaction.txId,
         sender: transaction.sender,
         receiver: transaction.receiver,
         amount: transaction.amount,
         timestamp: transaction.timestamp,
         nonce: transaction.nonce,
-        status: transaction.status,
       );
-      final signature = signPayloadMap(payloadMap);
 
       transaction = transaction.copyWith(signature: signature);
-
-      if (kDebugMode) {
-        debugPrint("TX PAYLOAD (debug only): ${jsonEncode(payloadMap)}");
-        debugPrint("TX SIGNATURE (debug only): $signature");
-      }
 
       final storageKey = "pending_transactions_$senderId";
       final existingRaw = await StorageService.getItem(storageKey);

@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart';
 import '../models/user.dart';
 import '../models/wallet.dart';
 import '../services/api_service.dart';
+import '../services/key_management_service.dart';
 import '../services/storage_service.dart';
 import '../sms_payment/sms_key_sync_service.dart';
 
@@ -266,6 +267,10 @@ class AuthProvider extends ChangeNotifier {
       // key is new, and without this every offline SMS payment would be
       // rejected as "Invalid signature". Guarded and silent.
       unawaited(SmsKeySyncService.syncIfNeeded());
+
+      // Same for the offline-payment signing key: the server can only verify
+      // this user's offline payments once it has the device's public key.
+      unawaited(KeyManagementService.instance.registerWithServer());
     } catch (error) {
       debugPrint("FETCH WALLET ERROR: $error");
     }
@@ -296,6 +301,7 @@ class AuthProvider extends ChangeNotifier {
     await StorageService.removeItem("user");
     await StorageService.removeItem("local_wallet");
     SmsKeySyncService.reset();
+    KeyManagementService.instance.resetRegistration();
 
     user = null;
     token = null;

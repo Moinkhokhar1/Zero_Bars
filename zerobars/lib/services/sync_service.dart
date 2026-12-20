@@ -1,12 +1,9 @@
 import 'dart:convert';
-import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'storage_service.dart';
 import 'api_service.dart';
 
 class SyncService {
-  static const String _secretKey = 'offline-payment-secret';
-
   // ✅ Must match TransactionEngine & SyncEngine key pattern
   static String _pendingKey(String senderId) => "pending_transactions_$senderId";
 
