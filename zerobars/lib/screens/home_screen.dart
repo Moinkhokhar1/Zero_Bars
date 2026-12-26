@@ -279,12 +279,14 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       final result = await syncEngine.syncPendingTransactions();
       if (result["success"] == true) {
-        await StorageService.removeItem("local_wallet");
         await Future.delayed(const Duration(milliseconds: 500));
         await auth.fetchWallet();
         await Future.wait([_loadRecentTransactions(), _loadPending()]);
         if (mounted) {
-          _toast("Sync finished. Check Activity for each payment’s status.");
+          final rejected = (result["rejected"] as List?)?.length ?? 0;
+          _toast(rejected == 0
+              ? "Sync finished. Check Activity for each payment’s status."
+              : "${rejected == 1 ? "1 payment" : "$rejected payments"} couldn’t be completed and ${rejected == 1 ? "was" : "were"} cancelled. Your money was not taken. Ask the receiver to request it again.");
         }
       } else if (mounted) {
         _toast(result["message"] ?? "Nothing to sync right now.");

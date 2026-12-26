@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import '../services/app_lock_service.dart';
 import '../theme/zb_tokens.dart';
+import '../services/pin_security.dart';
 import '../widgets/forgot_pin_flow.dart';
+import '../widgets/pin_lockout.dart';
 import '../widgets/zb_pin_pad.dart';
 
 const _pinLength = 6;
@@ -34,7 +36,7 @@ class PaymentPinScreen extends StatefulWidget {
   State<PaymentPinScreen> createState() => _PaymentPinScreenState();
 }
 
-class _PaymentPinScreenState extends State<PaymentPinScreen> {
+class _PaymentPinScreenState extends State<PaymentPinScreen> with PinLockoutMixin<PaymentPinScreen> {
   String _input = '';
   String? _error;
   bool _bioAvailable = false;
@@ -49,6 +51,7 @@ class _PaymentPinScreenState extends State<PaymentPinScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) => _checkBiometrics());
+    WidgetsBinding.instance.addPostFrameCallback((_) => loadPinLockout());
   }
 
   void _finish(bool ok) {
@@ -82,7 +85,7 @@ class _PaymentPinScreenState extends State<PaymentPinScreen> {
   // ── PIN input ─────────────────────────────────────────────────────────────
 
   void _onDigit(String d) {
-    if (_input.length >= _pinLength || _checking || _finished) return;
+    if (_input.length >= _pinLength || _checking || _finished || isPinLocked) return;
     setState(() {
       _input += d;
       _error = null;
@@ -109,12 +112,12 @@ class _PaymentPinScreenState extends State<PaymentPinScreen> {
   }
 
   Future<void> _submit() async {
-    if (!mounted || _checking || _finished || _input.length != _pinLength) return;
+    if (!mounted || _checking || _finished || isPinLocked || _input.length != _pinLength) return;
     setState(() => _checking = true);
 
-    bool ok;
+    PinCheck check;
     try {
-      ok = await AppLockService.instance.verifyPin(_input);
+      check = await AppLockService.instance.verifyPinChecked(_input);
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -126,11 +129,21 @@ class _PaymentPinScreenState extends State<PaymentPinScreen> {
     }
     if (!mounted) return;
 
-    if (ok) {
+    if (check.ok) {
       _finish(true);
+    } else if (check.lockedFor != null) {
+      // Too many wrong PINs: pause entry (also when it was already paused).
+      setState(() {
+        _error = null;
+        _input = '';
+        _checking = false;
+      });
+      startPinLockout(check.lockedFor!);
     } else {
       setState(() {
-        _error = 'That PIN isn’t right. No payment has been sent. Try again.';
+        _error = check.status == PinCheckStatus.wrong
+            ? wrongPinMessage(check, 'No payment has been sent.')
+            : 'We couldn’t check your PIN. No payment has been sent. Try again.';
         _input = '';
         _checking = false;
       });
@@ -183,7 +196,7 @@ class _PaymentPinScreenState extends State<PaymentPinScreen> {
                     ZbPinDots(filled: _input.length, length: _pinLength),
                     const SizedBox(height: ZbSpace.s16),
                     ZbPinStatus(
-                      error: _error,
+                      error: lockoutMessage ?? _error,
                       busyLabel: _checking ? 'Checking…' : null,
                     ),
                     const Spacer(),

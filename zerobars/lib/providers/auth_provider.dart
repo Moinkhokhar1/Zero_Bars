@@ -4,6 +4,7 @@ import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import '../models/user.dart';
 import '../models/wallet.dart';
+import '../offline/pending_queue.dart';
 import '../services/api_service.dart';
 import '../services/key_management_service.dart';
 import '../services/storage_service.dart';
@@ -23,7 +24,6 @@ String _apiErrorMessage(DioException error, String fallback) {
 class AuthProvider extends ChangeNotifier {
   AppUser? user;
   String? token;
-  Wallet? localWallet;
   bool loading = false;
   bool hydrated = false;
 
@@ -199,6 +199,8 @@ class AuthProvider extends ChangeNotifier {
   }
 
   Future<void> restoreSession() async {
+    // Old builds kept copies of the held amount that nothing reads any more.
+    unawaited(clearLegacyWalletCache());
     try {
       final storedToken = await StorageService.getItem("token");
       final userData = await StorageService.getItem("user");
@@ -208,14 +210,13 @@ class AuthProvider extends ChangeNotifier {
           Map<String, dynamic>.from(jsonDecode(userData)),
         );
 
+        // The held amount is derived from the pending queue, which survives
+        // restarts; the stored wallet's copy of it is ignored.
         Wallet? mergedWallet = parsedUser.wallet;
-
-        final localWalletRaw = await StorageService.getItem("local_wallet");
-        if (localWalletRaw != null && parsedUser.wallet != null) {
-          final localWalletJson = Map<String, dynamic>.from(jsonDecode(localWalletRaw));
-          final local = Wallet.fromJson(localWalletJson);
-          mergedWallet = parsedUser.wallet!.copyWith(
-            lockedBalance: local.lockedBalance,
+        final senderId = PendingQueue.senderIdFor(parsedUser);
+        if (mergedWallet != null && senderId != null) {
+          mergedWallet = mergedWallet.copyWith(
+            lockedBalance: await PendingQueue.lockedAmount(senderId),
           );
         }
 
@@ -237,23 +238,12 @@ class AuthProvider extends ChangeNotifier {
         Map<String, dynamic>.from(response.data),
       );
 
-      // ✅ After sync, local_wallet is removed so lockedBalance = 0
-      // Only use local locked balance if local_wallet exists
-      final localWalletRaw = await StorageService.getItem("local_wallet");
-      num localLockedBalance = walletFromServer.lockedBalance; // default to server value
-
-      if (localWalletRaw != null) {
-        final local = Wallet.fromJson(
-          Map<String, dynamic>.from(jsonDecode(localWalletRaw)),
-        );
-        // Only override if local locked is higher (offline txs pending)
-        if (local.lockedBalance > walletFromServer.lockedBalance) {
-          localLockedBalance = local.lockedBalance;
-        }
-      }
-
+      // Never trust the server's locked_balance or a cached copy: what is held
+      // for un-synced offline payments is exactly what the pending queue holds.
+      final senderId = PendingQueue.senderIdFor(user);
       final mergedWallet = walletFromServer.copyWith(
-        lockedBalance: localLockedBalance,
+        lockedBalance:
+            senderId == null ? 0 : await PendingQueue.lockedAmount(senderId),
       );
 
       if (user != null) {
@@ -276,20 +266,6 @@ class AuthProvider extends ChangeNotifier {
     }
   }
 
-  Future<void> refreshLocalWallet() async {
-    try {
-      final localWalletRaw = await StorageService.getItem("local_wallet");
-      if (localWalletRaw != null) {
-        localWallet = Wallet.fromJson(
-          Map<String, dynamic>.from(jsonDecode(localWalletRaw)),
-        );
-        notifyListeners();
-      }
-    } catch (error) {
-      debugPrint("REFRESH LOCAL WALLET ERROR: $error");
-    }
-  }
-
   void setUserWallet(Wallet updatedWallet) {
     if (user == null) return;
     user = user!.copyWith(wallet: updatedWallet);
@@ -299,7 +275,7 @@ class AuthProvider extends ChangeNotifier {
   Future<void> logout() async {
     await StorageService.removeItem("token");
     await StorageService.removeItem("user");
-    await StorageService.removeItem("local_wallet");
+    unawaited(clearLegacyWalletCache());
     SmsKeySyncService.reset();
     KeyManagementService.instance.resetRegistration();
 

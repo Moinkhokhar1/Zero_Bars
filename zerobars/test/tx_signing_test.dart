@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -59,5 +60,32 @@ void main() {
     expect(isLegacySignature('a' * 64), isTrue);
     expect(isLegacySignature(null), isTrue);
     expect(isLegacySignature(_signature), isFalse);
+  });
+
+  group('generateOfflineNonce', () {
+    test('is always a positive 63-bit integer', () {
+      final random = Random(7);
+      const max63 = 9223372036854775807;
+      for (var i = 0; i < 5000; i++) {
+        final nonce = generateOfflineNonce(random);
+        expect(nonce, greaterThanOrEqualTo(0));
+        expect(nonce, lessThanOrEqualTo(max63));
+      }
+    });
+
+    test('uses the full range, not just 32 bits', () {
+      final random = Random(11);
+      final nonces = List.generate(2000, (_) => generateOfflineNonce(random));
+      expect(nonces.reduce(max), greaterThan(4294967296 * 1000));
+    });
+
+    test('does not collide in a sample big enough to break a 32-bit nonce', () {
+      // 100k draws from 32 bits collide ~69% of the time; from 63 bits, never.
+      final random = Random(3);
+      final seen = <int>{};
+      for (var i = 0; i < 100000; i++) {
+        expect(seen.add(generateOfflineNonce(random)), isTrue);
+      }
+    });
   });
 }

@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:cryptography/cryptography.dart';
+import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
@@ -83,6 +84,8 @@ class KeyManagementService {
       final response = await ApiService.instance.post(
         '/auth/device-key',
         data: {'publicKey': await getPublicKeyBase64()},
+        // A sleeping server can take most of a minute to wake up.
+        options: Options(receiveTimeout: const Duration(seconds: 45)),
       );
       _registered = response.data['success'] == true;
       return _registered;

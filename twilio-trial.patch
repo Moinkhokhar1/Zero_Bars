@@ -1,0 +1,631 @@
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/CHANGES-twilio-trial.md b/CHANGES-twilio-trial.md
+--- a/CHANGES-twilio-trial.md	1970-01-01 00:00:00.000000000 +0000
++++ b/CHANGES-twilio-trial.md	2026-12-25 08:50:52.535190867 +0000
+@@ -0,0 +1,23 @@
++# Making the SMS gateway testable on a free Twilio trial
++
++Why: a trial account adds "Sent from your Twilio trial account - " to every message it sends, and the receiver's app
++only recognised texts that START with `PAY_PENDING#`, so every payment notification would have been silently ignored.
++
++App
++- `sms_notify_parser.dart` (new): finds `PAY_PENDING#...` anywhere in the text and validates it (non-empty txId,
++  numeric amount). The sender number is still checked, so a text from anyone else is ignored.
++- Bug fixed: with no gateway number configured the sender check was `from.contains('')`, which is always true, so ANY
++  text containing the marker would have been announced. An unset gateway now matches nobody.
++- `sms_config.dart`: the gateway number is no longer hardcoded (it was a personal-looking +91 number in source). Set it
++  with `--dart-define=GATEWAY_NUMBER=+1...`. If unset, the app skips the notification SMS and the payment still
++  queues and settles on sync.
++
++Gateway
++- `gateway.js` exports `app` and only listens when run directly, so it can be tested.
++- `test/gateway.test.js` (12 tests, `npm test`): signature checks, HMAC, replay, expiry, injection via user names,
++  rate limiting. Run against fakes, so no Twilio account or Redis is needed.
++- `scripts/simulate-incoming.js`: sends a correctly signed incoming SMS, to test without texting a US number from an
++  Indian SIM.
++- `.env.example` and `README.md` (step-by-step Twilio trial setup).
++
++Not verified: that Twilio trial messages are delivered to Indian numbers (DLT). README step 4 tells you to check first.
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/gateway/.env.example b/gateway/.env.example
+--- a/gateway/.env.example	1970-01-01 00:00:00.000000000 +0000
++++ b/gateway/.env.example	2026-12-25 08:49:55.815971090 +0000
+@@ -0,0 +1,25 @@
++# --- Twilio (Console -> Account Info) ---
++TWILIO_ACCOUNT_SID=ACxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
++TWILIO_AUTH_TOKEN=your_auth_token
++
++# The Twilio number the app texts, and that sends notifications.
++# On a trial account this is the trial number Twilio gave you (E.164, e.g. +14155550123).
++GATEWAY_NUMBER=+14155550123
++
++# Public HTTPS address of THIS gateway, no trailing slash. Twilio signs each webhook
++# with this exact URL, so it must match what you typed in the Twilio console.
++PUBLIC_BASE_URL=https://your-gateway.example.com
++
++# --- Your ZeroBars server (server/) ---
++BACKEND_API_URL=https://your-server.example.com/api
++# Must equal BACKEND_API_KEY in server/.env
++BACKEND_API_KEY=change-me
++
++# --- Redis (used only to stop duplicate notifications) ---
++REDIS_URL=redis://localhost:6379
++
++# --- Optional ---
++# PORT=3000
++# SMS_MAX_AGE_SECONDS=600
++# UNVERIFIED_SMS_MAX_PER_FROM=3
++# UNVERIFIED_SMS_WINDOW_SECONDS=600
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/gateway/README.md b/gateway/README.md
+--- a/gateway/README.md	1970-01-01 00:00:00.000000000 +0000
++++ b/gateway/README.md	2026-12-25 08:50:52.534206182 +0000
+@@ -0,0 +1,42 @@
++# SMS gateway (Twilio)
++
++Receives the "PAY#..." text an offline sender's phone sends, checks its HMAC, and texts the receiver
++"PAY_PENDING#..." plus a receipt to the sender. It never moves money: wallets settle when the app syncs.
++
++This guide is for **testing with a free Twilio trial account**. A trial is fine for a demo, not for real users.
++
++## What a trial can and cannot do (from Twilio's docs)
++- Free for 30 days, with 100 free SMS units, and no credit card to sign up.
++- It can only text **verified** numbers (up to 5; the number you signed up with is verified automatically).
++- Every message Twilio sends starts with "Sent from your Twilio trial account -". The app is built to cope with that.
++- Unknown to me: whether Twilio trial messages reach Indian numbers, since India requires DLT registration for
++  business SMS. Check this first (step 4) before spending time on anything else.
++
++## Setup
++1. Create a trial account at twilio.com.
++2. In the Console, get your trial phone number (Phone Numbers). This is your `GATEWAY_NUMBER`.
++3. Verify every phone you will test with (Phone Numbers -> Verified Caller IDs -> Add): the receiver's phone
++   and the sender's phone, so the gateway's replies can reach them.
++4. Check Twilio can text your phone at all: use "Try SMS" in the Console to message your own verified number.
++   If it never arrives, the gateway cannot work on this trial; use `npm test` and the simulator below to test the logic.
++5. Start Redis (it only stops duplicate notifications). Locally: `docker run -p 6379:6379 redis`, or a free hosted
++   Redis. Then set `REDIS_URL`.
++6. Give the gateway a public HTTPS address. For local testing, run a tunnel (ngrok or cloudflared) to port 3000 and
++   use its https URL as `PUBLIC_BASE_URL` (no trailing slash).
++7. `cp .env.example .env` and fill it in. `BACKEND_API_KEY` must equal `BACKEND_API_KEY` in `server/.env`, and
++   `BACKEND_API_URL` must end in `/api`.
++8. In the Console open your number -> Messaging -> "A message comes in": Webhook, HTTP POST,
++   `https://<your PUBLIC_BASE_URL>/sms/incoming`.
++9. `npm install`, then `npm start`. Open `/health`: it should say `"status":"ok"`.
++10. Build the app with your number: `flutter run --dart-define=GATEWAY_NUMBER=+1XXXXXXXXXX`
++    (the app no longer has a number built in; without this it skips the notification text).
++    The sender's SIM texts that number, which may count as an international SMS on your plan.
++
++## Test without sending a real text
++`node scripts/simulate-incoming.js --from +91SENDERPHONE --sender <senderId> --receiver <receiverId> --amount 10 --secret <sender's sms_secret_key>`
++sends the gateway a correctly signed incoming message, exactly as Twilio would. The gateway will then really
++text the receiver and sender through Twilio (using trial units).
++
++## Automated tests
++`npm test` runs the gateway against fakes for Twilio, Redis and the backend: signature checking, HMAC checking,
++duplicates, expiry, rate limiting, and name sanitising. No Twilio account is needed.
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/gateway/gateway.js b/gateway/gateway.js
+--- a/gateway/gateway.js	2026-12-20 05:41:14.000000000 +0000
++++ b/gateway/gateway.js	2026-12-25 08:50:05.785934247 +0000
+@@ -254,9 +254,14 @@
+   res.json({ status: redisOk ? 'ok' : 'degraded', gateway: GATEWAY_NUMBER, redis: redisOk });
+ });
+ 
+-const PORT = process.env.PORT || 3000;
+-app.listen(PORT, () => {
+-  console.log(`OfflinePay SMS Gateway running on port ${PORT}`);
+-  console.log(`Gateway number: ${GATEWAY_NUMBER}`);
+-  console.log(`Twilio webhook URL: POST /sms/incoming (notify only; wallets settle on app sync)`);
+-});
++// Only listen when run directly (`npm start`); tests import `app` instead.
++if (require.main === module) {
++  const PORT = process.env.PORT || 3000;
++  app.listen(PORT, () => {
++    console.log(`OfflinePay SMS Gateway running on port ${PORT}`);
++    console.log(`Gateway number: ${GATEWAY_NUMBER}`);
++    console.log(`Twilio webhook URL: POST /sms/incoming (notify only; wallets settle on app sync)`);
++  });
++}
++
++module.exports = { app };
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/gateway/package.json b/gateway/package.json
+--- a/gateway/package.json	2026-12-20 05:41:14.000000000 +0000
++++ b/gateway/package.json	2026-12-25 08:49:59.250315248 +0000
+@@ -5,7 +5,8 @@
+   "main": "gateway.js",
+   "scripts": {
+     "start": "node gateway.js",
+-    "dev": "nodemon gateway.js"
++    "dev": "nodemon gateway.js",
++    "test": "node --test \"test/*.test.js\""
+   },
+   "dependencies": {
+     "axios": "^1.6.0",
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/gateway/scripts/simulate-incoming.js b/gateway/scripts/simulate-incoming.js
+--- a/gateway/scripts/simulate-incoming.js	1970-01-01 00:00:00.000000000 +0000
++++ b/gateway/scripts/simulate-incoming.js	2026-12-25 08:49:55.817502010 +0000
+@@ -0,0 +1,61 @@
++#!/usr/bin/env node
++/**
++ * Sends the gateway a correctly signed "incoming SMS", exactly as Twilio would,
++ * so you can test the gateway without texting a US number from an Indian SIM.
++ *
++ *   node scripts/simulate-incoming.js \
++ *     --from +919000000001 --sender <senderUserId> --receiver <receiverUserId> \
++ *     --amount 10 --secret <sender's sms_secret_key>
++ *
++ * Optional: --url http://localhost:3000   --tx my-tx-id
++ *
++ * Reads TWILIO_AUTH_TOKEN and PUBLIC_BASE_URL from gateway/.env. NOTE: the gateway
++ * then really sends the receiver notification and the sender receipt through
++ * Twilio, which uses trial units and needs both numbers verified in your trial.
++ */
++require('dotenv').config();
++const crypto = require('crypto');
++const twilio = require('twilio');
++
++const args = {};
++for (let i = 2; i < process.argv.length; i += 2) {
++  args[process.argv[i].replace(/^--/, '')] = process.argv[i + 1];
++}
++
++for (const required of ['from', 'sender', 'receiver', 'amount', 'secret']) {
++  if (!args[required]) {
++    console.error(`Missing --${required}. See the usage at the top of this file.`);
++    process.exit(1);
++  }
++}
++const token = process.env.TWILIO_AUTH_TOKEN;
++const publicBase = process.env.PUBLIC_BASE_URL;
++if (!token || !publicBase) {
++  console.error('Set TWILIO_AUTH_TOKEN and PUBLIC_BASE_URL in gateway/.env first.');
++  process.exit(1);
++}
++
++const txId = args.tx || `sim-${Date.now()}`;
++const amount = Number(args.amount).toFixed(2);
++const timestamp = Math.floor(Date.now() / 1000);
++const raw = `${txId}:${args.sender}:${args.receiver}:${amount}:${timestamp}`;
++const hmac = crypto.createHmac('sha256', args.secret).update(raw).digest('hex').substring(0, 32);
++const body = `PAY#${txId}#${args.sender}#${args.receiver}#${amount}#${timestamp}#${hmac}`;
++
++const params = { From: args.from, Body: body };
++// Twilio signs the PUBLIC url; we deliver to wherever the gateway actually listens.
++const signature = twilio.getExpectedTwilioSignature(token, `${publicBase}/sms/incoming`, params);
++const target = `${args.url || `http://localhost:${process.env.PORT || 3000}`}/sms/incoming`;
++
++fetch(target, {
++  method: 'POST',
++  headers: { 'content-type': 'application/x-www-form-urlencoded', 'x-twilio-signature': signature },
++  body: new URLSearchParams(params),
++}).then(async (res) => {
++  console.log(`tx ${txId}: gateway answered ${res.status}`);
++  console.log('Check the gateway log and the phones for the notification texts.');
++  if (res.status === 403) console.log('403 = signature rejected: PUBLIC_BASE_URL or TWILIO_AUTH_TOKEN differs from the running gateway.');
++}).catch((err) => {
++  console.error(`Could not reach ${target}: ${err.message}`);
++  process.exit(1);
++});
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/gateway/test/gateway.test.js b/gateway/test/gateway.test.js
+--- a/gateway/test/gateway.test.js	1970-01-01 00:00:00.000000000 +0000
++++ b/gateway/test/gateway.test.js	2026-12-25 08:50:04.498508722 +0000
+@@ -0,0 +1,213 @@
++const test = require('node:test');
++const assert = require('node:assert/strict');
++const crypto = require('crypto');
++const Module = require('module');
++const express = require('express');
++const realTwilio = require('twilio');
++
++const AUTH_TOKEN = 'test-auth-token';
++const PUBLIC = 'https://gateway.example.com';
++const GATEWAY_NUMBER = '+15005550006';
++const API_KEY = 'test-backend-key';
++
++// ---- fakes: no Redis server, no Twilio network -----------------------------
++const sent = [];
++const redisData = new Map();
++
++class FakeRedis {
++  on() {}
++  async set(key, value, _ex, _ttl, nx) {
++    if (nx === 'NX' && redisData.has(key)) return null;
++    redisData.set(key, value);
++    return 'OK';
++  }
++  async del(key) { redisData.delete(key); }
++  async incr(key) {
++    const n = (Number(redisData.get(key)) || 0) + 1;
++    redisData.set(key, String(n));
++    return n;
++  }
++  async expire() {}
++  async ping() { return 'PONG'; }
++}
++
++const originalLoad = Module._load;
++Module._load = function (request, ...rest) {
++  if (request === 'ioredis') return FakeRedis;
++  if (request === 'twilio') {
++    // Real signature validation, fake message sending.
++    const factory = () => ({
++      messages: { create: async (message) => { sent.push(message); return { sid: 'SM_TEST' }; } },
++    });
++    factory.validateRequest = realTwilio.validateRequest;
++    return factory;
++  }
++  return originalLoad.call(this, request, ...rest);
++};
++
++// ---- fake ZeroBars backend -------------------------------------------------
++const users = {};
++const resetUsers = () => {
++  users.alice = { name: 'Alice', phone: '+919000000001', key: 'alice-secret' };
++  users.bob = { name: 'Bob', phone: '+919000000002', key: 'bob-secret' };
++};
++
++let backendServer;
++let gatewayServer;
++let gatewayPort;
++
++test.before(async () => {
++  const backend = express();
++  backend.use((req, res, next) =>
++    req.headers['x-api-key'] === API_KEY ? next() : res.status(401).json({ success: false }));
++  backend.get('/users/:id/sms-key', (req, res) => {
++    const u = users[req.params.id];
++    return u ? res.json({ secretKey: u.key }) : res.status(404).json({ success: false });
++  });
++  backend.get('/users/:id/notify-info', (req, res) => {
++    const u = users[req.params.id];
++    return u ? res.json({ success: true, name: u.name, phone: u.phone }) : res.status(404).json({ success: false });
++  });
++  backendServer = await new Promise((resolve) => { const s = backend.listen(0, () => resolve(s)); });
++
++  Object.assign(process.env, {
++    TWILIO_ACCOUNT_SID: 'AC' + '0'.repeat(32),
++    TWILIO_AUTH_TOKEN: AUTH_TOKEN,
++    PUBLIC_BASE_URL: PUBLIC,
++    GATEWAY_NUMBER,
++    BACKEND_API_URL: `http://127.0.0.1:${backendServer.address().port}`,
++    BACKEND_API_KEY: API_KEY,
++  });
++
++  const { app } = require('../gateway');
++  gatewayServer = await new Promise((resolve) => { const s = app.listen(0, () => resolve(s)); });
++  gatewayPort = gatewayServer.address().port;
++});
++
++test.after(() => {
++  backendServer?.close();
++  gatewayServer?.close();
++  Module._load = originalLoad;
++  setImmediate(() => process.exit(0)); // the gateway leaves no handles to close
++});
++
++test.beforeEach(() => {
++  sent.length = 0;
++  redisData.clear();
++  resetUsers();
++});
++
++// ---- helpers ---------------------------------------------------------------
++function payload({ txId = 'tx-1', sender = 'alice', receiver = 'bob', amount = '10.00', ts = Math.floor(Date.now() / 1000), key = 'alice-secret', hmac } = {}) {
++  const raw = `${txId}:${sender}:${receiver}:${amount}:${ts}`;
++  const mac = hmac ?? crypto.createHmac('sha256', key).update(raw).digest('hex').substring(0, 32);
++  return `PAY#${txId}#${sender}#${receiver}#${amount}#${ts}#${mac}`;
++}
++
++async function postSms(params, signature = 'valid') {
++  const headers = { 'content-type': 'application/x-www-form-urlencoded' };
++  if (signature === 'valid') {
++    headers['x-twilio-signature'] = realTwilio.getExpectedTwilioSignature(AUTH_TOKEN, `${PUBLIC}/sms/incoming`, params);
++  } else if (signature === 'bad') {
++    headers['x-twilio-signature'] = 'AAAAAAAAAAAAAAAAAAAAAAAAAAA=';
++  }
++  return fetch(`http://127.0.0.1:${gatewayPort}/sms/incoming`, {
++    method: 'POST', headers, body: new URLSearchParams(params),
++  });
++}
++
++const textsTo = (to) => sent.filter((m) => m.to === to).map((m) => m.body);
++
++// ---- tests -----------------------------------------------------------------
++test('rejects a request with a missing or wrong Twilio signature, sends nothing', async () => {
++  const params = { From: '+919000000001', Body: payload() };
++  assert.equal((await postSms(params, 'none')).status, 403);
++  assert.equal((await postSms(params, 'bad')).status, 403);
++  assert.equal(sent.length, 0);
++});
++
++test('a signature made for a different body is rejected', async () => {
++  const signed = { From: '+919000000001', Body: payload() };
++  const headers = {
++    'content-type': 'application/x-www-form-urlencoded',
++    'x-twilio-signature': realTwilio.getExpectedTwilioSignature(AUTH_TOKEN, `${PUBLIC}/sms/incoming`, signed),
++  };
++  const res = await fetch(`http://127.0.0.1:${gatewayPort}/sms/incoming`, {
++    method: 'POST', headers,
++    body: new URLSearchParams({ From: '+919000000001', Body: payload({ amount: '9999.00' }) }),
++  });
++  assert.equal(res.status, 403);
++  assert.equal(sent.length, 0);
++});
++
++test('texts that do not start with PAY# are ignored', async () => {
++  const res = await postSms({ From: '+919000000001', Body: 'hello' });
++  assert.equal(res.status, 200);
++  assert.equal(sent.length, 0);
++});
++
++test('a valid payment notifies the receiver and sends the sender a receipt', async () => {
++  const res = await postSms({ From: '+919000000001', Body: payload() });
++  assert.equal(res.status, 200);
++
++  assert.deepEqual(textsTo('+919000000002'), ['PAY_PENDING#tx-1#10.00#Alice']);
++  const receipt = textsTo('+919000000001');
++  assert.equal(receipt.length, 1);
++  assert.match(receipt[0], /^RECEIPT#Offline payment of Rs\.10\.00 to Bob was notified\./);
++  assert.ok(sent.every((m) => m.from === GATEWAY_NUMBER));
++});
++
++test('the same payment cannot notify the receiver twice', async () => {
++  const params = { From: '+919000000001', Body: payload() };
++  await postSms(params);
++  sent.length = 0;
++  await postSms(params);
++
++  assert.deepEqual(textsTo('+919000000002'), []);
++  assert.match(textsTo('+919000000001')[0], /already notified/);
++});
++
++test('a wrong HMAC is "unverified": only the sender hears, the receiver is never told', async () => {
++  await postSms({ From: '+919000000001', Body: payload({ hmac: 'f'.repeat(32) }) });
++  assert.deepEqual(textsTo('+919000000002'), []);
++  assert.match(textsTo('+919000000001')[0], /^UNVERIFIED#/);
++});
++
++test('an HMAC made with someone else\'s key is rejected', async () => {
++  await postSms({ From: '+919000000009', Body: payload({ key: 'bob-secret' }) });
++  assert.deepEqual(textsTo('+919000000002'), []);
++});
++
++test('an old message is rejected as expired', async () => {
++  const old = Math.floor(Date.now() / 1000) - 3600;
++  await postSms({ From: '+919000000001', Body: payload({ ts: old }) });
++  assert.deepEqual(textsTo('+919000000002'), []);
++  assert.equal(textsTo('+919000000001')[0], 'FAILED#Payment expired. Please retry.');
++});
++
++test('malformed payloads, paying yourself, and an unknown receiver notify nobody', async () => {
++  await postSms({ From: '+919000000001', Body: 'PAY#only#three#parts' });
++  await postSms({ From: '+919000000001', Body: payload({ sender: 'alice', receiver: 'alice', txId: 'self-1' }) });
++  await postSms({ From: '+919000000001', Body: payload({ receiver: 'nobody', txId: 'ghost-1' }) });
++  assert.deepEqual(textsTo('+919000000002'), []);
++});
++
++test('a "#" or newline in a user name cannot inject extra fields into the notification', async () => {
++  users.alice.name = 'Al#ice\nX#99.00';
++  await postSms({ From: '+919000000001', Body: payload() });
++  const notification = textsTo('+919000000002')[0];
++  assert.equal(notification.split('#').length, 4);
++  assert.ok(!notification.includes('\n'));
++});
++
++test('unverified replies are rate-limited per phone', async () => {
++  for (let i = 0; i < 6; i++) {
++    await postSms({ From: '+919000000001', Body: payload({ txId: `bad-${i}`, hmac: '0'.repeat(32) }) });
++  }
++  assert.equal(textsTo('+919000000001').length, 3); // default limit of 3 per window
++});
++
++test('health endpoint reports ok', async () => {
++  const res = await fetch(`http://127.0.0.1:${gatewayPort}/health`);
++  assert.equal((await res.json()).status, 'ok');
++});
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/zerobars/lib/sms_payment/sms_config.dart b/zerobars/lib/sms_payment/sms_config.dart
+--- a/zerobars/lib/sms_payment/sms_config.dart	2026-12-20 05:41:14.000000000 +0000
++++ b/zerobars/lib/sms_payment/sms_config.dart	2026-12-25 08:50:24.138454371 +0000
+@@ -1,4 +1,13 @@
+-/// Single source of truth for the SMS gateway number.
+-/// Must be the Twilio number that the gateway webhook (/sms/incoming) listens on
+-/// (TWILIO_PHONE_NUMBER / GATEWAY_NUMBER in gateway/.env).
+-const String kGatewayNumber = '+917201074880';
++/// The number of the SMS gateway (the Twilio number that the gateway's
++/// /sms/incoming webhook listens on; GATEWAY_NUMBER in gateway/.env).
++///
++/// It is NOT hardcoded: pass it when you run or build the app, e.g.
++///   flutter run --dart-define=GATEWAY_NUMBER=+14155550123
++///   flutter build apk --dart-define=GATEWAY_NUMBER=+14155550123
++///
++/// If it is not set, the app skips the notification SMS (offline payments still
++/// queue and settle when the sender syncs) and ignores incoming "payment
++/// initiated" texts, because it cannot tell which number to trust.
++const String kGatewayNumber = String.fromEnvironment('GATEWAY_NUMBER');
++
++bool get isSmsGatewayConfigured => kGatewayNumber.trim().isNotEmpty;
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/zerobars/lib/sms_payment/sms_listener_service.dart b/zerobars/lib/sms_payment/sms_listener_service.dart
+--- a/zerobars/lib/sms_payment/sms_listener_service.dart	2026-12-20 05:41:14.000000000 +0000
++++ b/zerobars/lib/sms_payment/sms_listener_service.dart	2026-12-25 08:50:24.151284905 +0000
+@@ -7,6 +7,7 @@
+ import 'package:flutter_tts/flutter_tts.dart';
+ import 'package:another_telephony/telephony.dart'; // ← replaces telephony
+ import 'sms_config.dart';
++import 'sms_notify_parser.dart';
+ import 'sms_crypto_util.dart';
+ 
+ const _notifChannelId = 'offlinepay_sms';
+@@ -117,26 +118,11 @@
+   await tts.setPitch(1.0);
+ }
+ 
+-bool _isPendingNotifySms(String from, String body) {
+-  return from.contains(kGatewayNumber.replaceAll('+', '')) &&
+-      body.startsWith('PAY_PENDING#');
+-}
++bool _isPendingNotifySms(String from, String body) =>
++    isFromGateway(from, kGatewayNumber) && extractPendingNotify(body) != null;
+ 
+ /// PAY_PENDING#txId#amount#senderName — notify only; not a credit.
+-Map<String, String>? _parsePendingNotify(String body) {
+-  try {
+-    final parts = body.trim().split('#');
+-    if (parts.length < 4) return null;
+-    if (parts[0] != 'PAY_PENDING') return null;
+-    return {
+-      'txId': parts[1],
+-      'amount': parts[2],
+-      'sender': parts.sublist(3).join('#'),
+-    };
+-  } catch (_) {
+-    return null;
+-  }
+-}
++Map<String, String>? _parsePendingNotify(String body) => parsePendingNotify(body);
+ 
+ class SmsPaymentEvents {
+   static final _controller = StreamController<Map<String, String>>.broadcast();
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/zerobars/lib/sms_payment/sms_notify_parser.dart b/zerobars/lib/sms_payment/sms_notify_parser.dart
+--- a/zerobars/lib/sms_payment/sms_notify_parser.dart	1970-01-01 00:00:00.000000000 +0000
++++ b/zerobars/lib/sms_payment/sms_notify_parser.dart	2026-12-25 08:50:24.139788378 +0000
+@@ -0,0 +1,47 @@
++/// Recognising the "payment initiated" text the gateway sends to a receiver:
++///   PAY_PENDING#<txId>#<amount>#<sender name>
++///
++/// Kept free of plugins so it can be unit tested.
++const _marker = 'PAY_PENDING#';
++
++/// True if [from] is the gateway. An unset gateway number matches NOTHING (an
++/// empty string is contained in every string, which used to make the check
++/// pass for any sender).
++bool isFromGateway(String from, String gatewayNumber) {
++  final gateway = gatewayNumber.replaceAll(RegExp(r'\D'), '');
++  if (gateway.isEmpty) return false;
++  return from.replaceAll(RegExp(r'\D'), '').contains(gateway);
++}
++
++/// Finds the notification inside the text, or null.
++///
++/// It does not require the text to START with the marker: a Twilio trial
++/// account puts "Sent from your Twilio trial account - " in front of every
++/// message it sends, and a strict check would silently ignore every payment
++/// notification during testing. Trust comes from the sender number
++/// ([isFromGateway]), not from where the marker sits.
++String? extractPendingNotify(String body) {
++  final index = body.indexOf(_marker);
++  if (index < 0) return null;
++  return body.substring(index).trim();
++}
++
++/// {txId, amount, sender}, or null if the text is not a well-formed
++/// notification (including a non-numeric amount, which would be read aloud).
++Map<String, String>? parsePendingNotify(String body) {
++  final notify = extractPendingNotify(body);
++  if (notify == null) return null;
++
++  final parts = notify.split('#');
++  if (parts.length < 4 || parts[0] != 'PAY_PENDING') return null;
++
++  final txId = parts[1];
++  final amount = parts[2];
++  if (txId.isEmpty || double.tryParse(amount) == null) return null;
++
++  return {
++    'txId': txId,
++    'amount': amount,
++    'sender': parts.sublist(3).join('#'),
++  };
++}
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/zerobars/lib/sms_payment/sms_payment_service.dart b/zerobars/lib/sms_payment/sms_payment_service.dart
+--- a/zerobars/lib/sms_payment/sms_payment_service.dart	2026-12-20 05:41:14.000000000 +0000
++++ b/zerobars/lib/sms_payment/sms_payment_service.dart	2026-12-25 08:50:24.151578882 +0000
+@@ -32,6 +32,15 @@
+     required String receiverId,
+     required double amount,
+   }) async {
++    // 0. Without a gateway number there is nobody to text. Offline payments
++    //    still queue and settle on sync; only the notification is skipped.
++    if (!isSmsGatewayConfigured) {
++      return SmsSendResult(
++        success: false,
++        message: 'The SMS gateway is not set up in this build.',
++      );
++    }
++
+     // 1. Permission
+     if (!await Permission.sms.isGranted) {
+       if (!await requestPermission()) {
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/zerobars/test/sms_notify_parser_test.dart b/zerobars/test/sms_notify_parser_test.dart
+--- a/zerobars/test/sms_notify_parser_test.dart	1970-01-01 00:00:00.000000000 +0000
++++ b/zerobars/test/sms_notify_parser_test.dart	2026-12-25 08:50:24.155322611 +0000
+@@ -0,0 +1,74 @@
++import 'package:flutter_test/flutter_test.dart';
++import 'package:zerobars/sms_payment/sms_notify_parser.dart';
++
++void main() {
++  const notify = 'PAY_PENDING#tx-123#250.00#Alice';
++  const trialPrefix = 'Sent from your Twilio trial account - ';
++
++  group('parsePendingNotify', () {
++    test('reads a plain notification', () {
++      expect(parsePendingNotify(notify), {
++        'txId': 'tx-123',
++        'amount': '250.00',
++        'sender': 'Alice',
++      });
++    });
++
++    test('still works when a Twilio trial account puts its prefix in front', () {
++      expect(parsePendingNotify('$trialPrefix$notify'), {
++        'txId': 'tx-123',
++        'amount': '250.00',
++        'sender': 'Alice',
++      });
++    });
++
++    test('tolerates surrounding whitespace and newlines', () {
++      expect(parsePendingNotify('  $trialPrefix\n$notify \n')?['txId'], 'tx-123');
++    });
++
++    test('a "#" left in the name is kept as part of the name', () {
++      expect(parsePendingNotify('PAY_PENDING#t#5#A#B')?['sender'], 'A#B');
++    });
++
++    test('rejects anything that is not a well-formed notification', () {
++      for (final bad in [
++        '',
++        'hello',
++        'PAY_PENDING#',
++        'PAY_PENDING#tx-1#10',                 // no sender field
++        'PAY_PENDING##10.00#Alice',            // empty txId
++        'PAY_PENDING#tx-1#ten#Alice',          // amount would be read aloud
++        'RECEIPT#Offline payment of Rs.10.00 to Bob was notified.',
++        'PAY#tx-1#a#b#10.00#1766200000#abcd',  // the payment text, not the notification
++      ]) {
++        expect(parsePendingNotify(bad), isNull, reason: bad);
++      }
++    });
++  });
++
++  group('extractPendingNotify', () {
++    test('finds the marker anywhere and drops what came before it', () {
++      expect(extractPendingNotify('$trialPrefix$notify'), notify);
++      expect(extractPendingNotify('nothing here'), isNull);
++    });
++  });
++
++  group('isFromGateway', () {
++    test('matches the gateway number however it is written', () {
++      expect(isFromGateway('+14155550123', '+14155550123'), isTrue);
++      expect(isFromGateway('14155550123', '+14155550123'), isTrue);
++      expect(isFromGateway('+1 (415) 555-0123', '+14155550123'), isTrue);
++    });
++
++    test('rejects other senders', () {
++      expect(isFromGateway('+919000000001', '+14155550123'), isFalse);
++      expect(isFromGateway('', '+14155550123'), isFalse);
++    });
++
++    test('an unset gateway number matches nobody (it used to match everybody)', () {
++      expect(isFromGateway('+919000000001', ''), isFalse);
++      expect(isFromGateway('anything', '   '), isFalse);
++      expect(isFromGateway('', ''), isFalse);
++    });
++  });
++}

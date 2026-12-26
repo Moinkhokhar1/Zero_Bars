@@ -3,17 +3,17 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:uuid/uuid.dart';
 import 'package:vibration/vibration.dart';
-import 'dart:math';
 import '../models/transaction.dart';
 import '../providers/auth_provider.dart';
 import '../services/storage_service.dart';
+import 'pending_queue.dart';
 import 'tx_signing.dart';
 import 'wallet_engine.dart';
 
 /// Creates offline transactions and signs them with this device's Ed25519 key
 /// (see tx_signing.dart); the server verifies against the sender's public key.
 ///
-/// IMPORTANT: the offline_balance/lock check in WalletEngine is a
+/// IMPORTANT: the offline_balance check in WalletEngine is a
 /// client-side UX guard only. The server MUST independently re-derive
 /// the sender's real offline_balance at sync time and reject anything
 /// that doesn't reconcile — never trust the client's claimed balance
@@ -55,15 +55,27 @@ class TransactionEngine {
     }
   }
 
-  /// Cryptographically random nonce — NOT a timestamp. A timestamp is
-  /// predictable and reusable; this prevents an attacker from crafting
-  /// a plausible-looking replayed payload with an adjusted clock value.
-  int _secureNonce() {
-    final rand = Random.secure();
-    return rand.nextInt(1 << 31) * 2 + rand.nextInt(2);
+  // Payments are created one at a time, and never while a sync is removing
+  // others. The funds check and the queue write are separate steps; without
+  // this, two rapid taps could both pass the check before either payment is
+  // saved, and together exceed the offline balance.
+  Future<Map<String, dynamic>> createOfflineTransaction({
+    required String senderId,
+    required String receiverId,
+    required num amount,
+    String? senderName,
+  }) {
+    return PendingQueue.exclusive(
+      () => _createOfflineTransaction(
+        senderId: senderId,
+        receiverId: receiverId,
+        amount: amount,
+        senderName: senderName,
+      ),
+    );
   }
 
-  Future<Map<String, dynamic>> createOfflineTransaction({
+  Future<Map<String, dynamic>> _createOfflineTransaction({
     required String senderId,
     required String receiverId,
     required num amount,
@@ -71,17 +83,18 @@ class TransactionEngine {
   }) async {
     // Client-side UX guard only — NOT the source of truth. Server
     // re-validates the real offline_balance independently at sync time.
-    final lockResult = await walletEngine.lockBalance(amount);
+    final fundsCheck =
+        await walletEngine.checkOfflineFunds(amount, senderId: senderId);
 
-    if (lockResult["success"] != true) {
+    if (fundsCheck["success"] != true) {
       return {
         "success": false,
-        "message": lockResult["message"],
+        "message": fundsCheck["message"],
       };
     }
 
     try {
-      final nonce = _secureNonce();
+      final nonce = generateOfflineNonce();
       final timestamp = DateTime.now().millisecondsSinceEpoch;
 
       var transaction = OfflineTransaction(
@@ -114,6 +127,9 @@ class TransactionEngine {
       existing.add(transaction.toJson());
       await StorageService.setItem(storageKey, jsonEncode(existing));
 
+      // The queue just grew, so the held amount did too.
+      await walletEngine.syncLocked(senderId: senderId);
+
       final user = authProvider.user;
       if (transaction.receiver == user?.id) {
         await _announcePayment(amount, senderName);
@@ -124,9 +140,9 @@ class TransactionEngine {
         "transaction": transaction,
       };
     } catch (error) {
-      // Roll back the local lock if transaction creation failed after
-      // the lock succeeded, so funds aren't stuck "locked" forever.
-      await walletEngine.unlockBalance(amount);
+      // Nothing is "locked" separately any more: the held amount is whatever
+      // the queue contains, so just re-read it to keep the UI truthful.
+      await walletEngine.syncLocked(senderId: senderId);
       if (kDebugMode) {
         debugPrint("TX ERROR: $error");
       }

@@ -41,7 +41,6 @@ class SyncService {
 
         if (remaining.isEmpty) {
           await StorageService.removeItem(storageKey);
-          await StorageService.removeItem("local_wallet");
           // Offline budget usage is derived live from this pending list,
           // so clearing it here automatically frees the full budget again.
         } else {

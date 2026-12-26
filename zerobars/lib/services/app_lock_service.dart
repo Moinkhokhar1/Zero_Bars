@@ -1,8 +1,23 @@
-import 'dart:convert';
-import 'package:crypto/crypto.dart';
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:local_auth/local_auth.dart';
+
+import 'pin_security.dart';
+
+class _FlutterSecretStore implements SecretStore {
+  _FlutterSecretStore(this._storage);
+  final FlutterSecureStorage _storage;
+
+  @override
+  Future<String?> read(String key) => _storage.read(key: key);
+
+  @override
+  Future<void> write(String key, String value) =>
+      _storage.write(key: key, value: value);
+
+  @override
+  Future<void> delete(String key) => _storage.delete(key: key);
+}
 
 class AppLockService {
   AppLockService._();
@@ -16,48 +31,39 @@ class AppLockService {
   );
   final _bio = LocalAuthentication();
 
-  static const _kPinKey = 'app_lock_pin_hash';
   static const _kBioEnabledKey = 'app_lock_bio_enabled';
 
-  String _hash(String pin) => sha256.convert(utf8.encode(pin)).toString();
+  // NOTE: nothing about the PIN (the PIN itself, its hash, or the stored
+  // record) may ever be logged. debugPrint still prints in release builds.
+  late final PinVault _vault = PinVault(_FlutterSecretStore(_storage));
 
-  Future<bool> isPinSet() async => (await _storage.read(key: _kPinKey)) != null;
+  Future<bool> isPinSet() => _vault.isSet();
 
-  // Future<void> setPin(String pin) async {
-  //   await _storage.write(key: _kPinKey, value: _hash(pin));
-  // }
-  //
-  // Future<bool> verifyPin(String pin) async {
-  //   final stored = await _storage.read(key: _kPinKey);
-  //   return stored != null && stored == _hash(pin);
-  // }
   Future<void> setPin(String pin) async {
-    final h = _hash(pin);
     try {
-      await _storage.write(key: _kPinKey, value: h);
-      debugPrint('🔐 SET pin="$pin" hash=$h — write completed');
-    } catch (e, st) {
-      debugPrint('🔐 SET FAILED: $e');
-      debugPrint('$st');
+      await _vault.setPin(pin);
+    } catch (e) {
+      debugPrint('🔐 SET PIN FAILED: ${e.runtimeType}');
       rethrow;
     }
   }
 
-  Future<bool> verifyPin(String pin) async {
+  /// Full result: includes wrong-guess counts and temporary pauses.
+  Future<PinCheck> verifyPinChecked(String pin) => _vault.verify(pin);
+
+  Future<bool> verifyPin(String pin) async => (await verifyPinChecked(pin)).ok;
+
+  /// Time left on a "too many wrong PINs" pause, or null.
+  Future<Duration?> lockRemaining() async {
     try {
-      final stored = await _storage.read(key: _kPinKey);
-      final h = _hash(pin);
-      debugPrint('🔐 VERIFY stored=$stored hash=$h match=${stored == h}');
-      return stored != null && stored == h;
-    } catch (e, st) {
-      debugPrint('🔐 READ FAILED: $e');
-      debugPrint('$st');
-      return false;
+      return await _vault.lockRemaining();
+    } catch (_) {
+      return null;
     }
   }
 
   Future<void> clearLock() async {
-    await _storage.delete(key: _kPinKey);
+    await _vault.clear();
     await _storage.delete(key: _kBioEnabledKey);
   }
 
@@ -83,8 +89,8 @@ class AppLockService {
           stickyAuth: true,
         ),
       );
-    } catch (e, st) {
-      debugPrint('🔐 BIOMETRIC AUTH FAILED: $e');
+    } catch (e) {
+      debugPrint('🔐 BIOMETRIC AUTH FAILED: ${e.runtimeType}');
       return false;
     }
   }

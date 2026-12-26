@@ -32,6 +32,15 @@ class SmsPaymentService {
     required String receiverId,
     required double amount,
   }) async {
+    // 0. Without a gateway number there is nobody to text. Offline payments
+    //    still queue and settle on sync; only the notification is skipped.
+    if (!isSmsGatewayConfigured) {
+      return SmsSendResult(
+        success: false,
+        message: 'The SMS gateway is not set up in this build.',
+      );
+    }
+
     // 1. Permission
     if (!await Permission.sms.isGranted) {
       if (!await requestPermission()) {

@@ -148,9 +148,12 @@ class _PaymentSheetScreenState extends State<PaymentSheetScreen> {
   double _available(AuthProvider auth, {bool? online}) {
     final w = auth.user?.wallet;
     final isOnline = online ?? _online;
+    // Offline holds come out of the OFFLINE pool, so they must not reduce what
+    // can be spent online. Offline spending is checked against the queue by
+    // WalletEngine.checkOfflineFunds; this figure is only what the UI shows.
     final v = isOnline
-        ? (w?.balance ?? 0).toDouble() - (w?.lockedBalance ?? 0).toDouble()
-        : (w?.offlineBalance ?? 0).toDouble();
+        ? (w?.balance ?? 0).toDouble()
+        : ((w?.offlineBalance ?? 0) - (w?.lockedBalance ?? 0)).toDouble();
     return v < 0 ? 0 : v;
   }
 

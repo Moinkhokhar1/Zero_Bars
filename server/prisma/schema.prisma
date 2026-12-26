@@ -45,13 +45,17 @@ model Transaction {
   receiver_id String
   amount      Decimal  @db.Decimal(12, 2)
   status      String
-  nonce       BigInt   @unique
+  nonce       BigInt
   signature   String
   is_offline  Boolean  @default(true)
   created_at  DateTime @default(now())
   note        String?
   receiver    User     @relation("receivedTransactions", fields: [receiver_id], references: [id])
   sender      User     @relation("sentTransactions", fields: [sender_id], references: [id])
+
+  // A nonce only has to be unique per sender. A global unique let two unrelated
+  // users' random nonces collide and silently drop a legitimate payment.
+  @@unique([sender_id, nonce])
 }
 
 model SyncLog {

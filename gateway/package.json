@@ -5,7 +5,8 @@
   "main": "gateway.js",
   "scripts": {
     "start": "node gateway.js",
-    "dev": "nodemon gateway.js"
+    "dev": "nodemon gateway.js",
+    "test": "node --test \"test/*.test.js\""
   },
   "dependencies": {
     "axios": "^1.6.0",

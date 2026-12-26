@@ -7,13 +7,26 @@ const { buildSigningMessage, verifyOfflineSignature } = require("../utils/offlin
 const MAX_BATCH_SIZE = 200;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/;
 
+// Largest value the BigInt (64-bit signed) nonce column can hold.
+const MAX_NONCE = 2n ** 63n - 1n;
+
+/**
+ * Accepts a non-negative integer that fits the column. The app sends the nonce
+ * as a decimal STRING because it is a 63-bit number: a JSON number above 2^53
+ * loses digits in JavaScript, which would silently change the signed message.
+ * Unsafe numbers are therefore rejected rather than rounded, and strings must
+ * be plain digits (BigInt("0x10") or BigInt(" 5 ") would otherwise be accepted).
+ */
 function toNonce(value) {
-  if (typeof value !== "string" && typeof value !== "number") return null;
-  try {
-    return BigInt(value);
-  } catch {
+  let nonce;
+  if (typeof value === "string" && /^\d{1,19}$/.test(value)) {
+    nonce = BigInt(value);
+  } else if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    nonce = BigInt(value);
+  } else {
     return null;
   }
+  return nonce <= MAX_NONCE ? nonce : null;
 }
 
 /**

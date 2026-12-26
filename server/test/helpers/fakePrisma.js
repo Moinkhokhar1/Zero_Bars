@@ -63,7 +63,7 @@ function createFake() {
     return Object.fromEntries(Object.keys(select).filter((k) => select[k]).map((k) => [k, row[k]]));
   };
 
-  const table = (name, { unique = [], idField = "id" } = {}) => ({
+  const table = (name, { unique = [], uniqueSets = [], idField = "id" } = {}) => ({
     async findUnique({ where, select, include } = {}) {
       const row = db[name].find((r) => matches(r, where));
       if (!row) return null;
@@ -93,6 +93,9 @@ function createFake() {
       const row = { id: crypto.randomUUID(), created_at: new Date(), ...data };
       for (const field of unique) {
         if (row[field] != null && db[name].some((r) => r[field] === row[field])) throw uniqueError(field);
+      }
+      for (const fields of uniqueSets) {
+        if (fields.every((f) => row[f] != null) && db[name].some((r) => fields.every((f) => r[f] === row[f]))) throw uniqueError(fields.join(","));
       }
       if (name === "transactions") {
         if (!db.users.some((u) => u.id === row.sender_id) || !db.users.some((u) => u.id === row.receiver_id)) {
@@ -144,7 +147,7 @@ function createFake() {
     _db: db,
     user: table("users", { unique: ["email", "phone"] }),
     wallet: table("wallets", { unique: ["user_id"] }),
-    transaction: table("transactions", { unique: ["id", "nonce"] }),
+    transaction: table("transactions", { unique: ["id"], uniqueSets: [["sender_id", "nonce"]] }),
     otp: table("otps"),
     bankAccount: table("bankAccounts", { unique: ["user_id"] }),
     withdrawal: table("withdrawals"),

@@ -1257,8 +1257,10 @@ class _RechargeSheetState extends State<_RechargeSheet> {
   bool _isSubmitting = false;
   String? _error;
 
-  num get _available => (widget.wallet.balance - widget.wallet.lockedBalance)
-      .clamp(0, widget.wallet.balance);
+  // Recharging moves ONLINE balance into the offline pool. Payments held in
+  // the offline queue are already inside the offline pool, so they must not
+  // reduce what can be recharged.
+  num get _available => widget.wallet.balance < 0 ? 0 : widget.wallet.balance;
 
   @override
   void dispose() {

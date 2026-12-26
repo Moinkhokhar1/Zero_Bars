@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import '../services/key_management_service.dart';
 
 /// Offline payment signatures, scheme v2.
@@ -61,3 +63,20 @@ final _legacyHexSignature = RegExp(r'^[0-9a-f]{64}$');
 
 bool isLegacySignature(String? signature) =>
     signature == null || _legacyHexSignature.hasMatch(signature);
+
+/// A random 63-bit, always-positive nonce (fits the server's BigInt column).
+///
+/// The server only requires a nonce to be unique per sender. 32 random bits
+/// (the old size) start colliding after tens of thousands of payments; 63 bits
+/// make an accidental collision practically impossible.
+///
+/// Because the value can exceed 2^53 it must travel as a decimal STRING in
+/// JSON (see SyncEngine): a JSON number loses digits in JavaScript, which would
+/// change the signed message. Uses multiplication, not `<<`, so it also stays
+/// correct if this ever compiles to JS (where ints are 53-bit and `<<` is 32-bit).
+int generateOfflineNonce([Random? random]) {
+  final rand = random ?? Random.secure();
+  final high = rand.nextInt(1 << 31); // 31 bits, keeps the result positive
+  final low = rand.nextInt(1 << 32); // 32 bits
+  return high * 4294967296 + low;
+}

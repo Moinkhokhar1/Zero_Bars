@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
 import '../services/app_lock_service.dart';
 import '../theme/zb_tokens.dart';
+import '../services/pin_security.dart';
 import '../widgets/forgot_pin_flow.dart';
+import '../widgets/pin_lockout.dart';
 import '../widgets/zb_pin_pad.dart';
 
 const _pinLength = 6;
@@ -14,7 +16,7 @@ class LockScreen extends StatefulWidget {
   State<LockScreen> createState() => _LockScreenState();
 }
 
-class _LockScreenState extends State<LockScreen> {
+class _LockScreenState extends State<LockScreen> with PinLockoutMixin<LockScreen> {
   String _input = '';
   String? _error;
   bool _bioAvailable = false;
@@ -24,6 +26,7 @@ class _LockScreenState extends State<LockScreen> {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) => _checkBiometrics());
+    WidgetsBinding.instance.addPostFrameCallback((_) => loadPinLockout());
   }
 
   // ── Biometrics ────────────────────────────────────────────────────────────
@@ -51,7 +54,7 @@ class _LockScreenState extends State<LockScreen> {
   // ── PIN input ─────────────────────────────────────────────────────────────
 
   void _onDigit(String d) {
-    if (_input.length >= _pinLength || _checking) return;
+    if (_input.length >= _pinLength || _checking || isPinLocked) return;
     setState(() {
       _input += d;
       _error = null;
@@ -78,12 +81,12 @@ class _LockScreenState extends State<LockScreen> {
   }
 
   Future<void> _submit() async {
-    if (!mounted || _checking || _input.length != _pinLength) return;
+    if (!mounted || _checking || isPinLocked || _input.length != _pinLength) return;
     setState(() => _checking = true);
 
-    bool ok;
+    PinCheck check;
     try {
-      ok = await AppLockService.instance.verifyPin(_input);
+      check = await AppLockService.instance.verifyPinChecked(_input);
     } catch (_) {
       if (!mounted) return;
       setState(() {
@@ -95,11 +98,21 @@ class _LockScreenState extends State<LockScreen> {
     }
     if (!mounted) return;
 
-    if (ok) {
+    if (check.ok) {
       widget.onUnlocked();
+    } else if (check.lockedFor != null) {
+      // Too many wrong PINs: pause entry (also when it was already paused).
+      setState(() {
+        _error = null;
+        _input = '';
+        _checking = false;
+      });
+      startPinLockout(check.lockedFor!);
     } else {
       setState(() {
-        _error = 'That PIN isn’t right. Your money isn’t affected. Try again.';
+        _error = check.status == PinCheckStatus.wrong
+            ? wrongPinMessage(check, 'Your money isn’t affected.')
+            : 'We couldn’t check your PIN. Your money isn’t affected. Try again.';
         _input = '';
         _checking = false;
       });
@@ -139,7 +152,7 @@ class _LockScreenState extends State<LockScreen> {
                     // ↓↓↓ the three shared widgets go here ↓↓↓
                     ZbPinDots(filled: _input.length, length: _pinLength),
                     const SizedBox(height: ZbSpace.s16),
-                    ZbPinStatus(error: _error, busyLabel: _checking ? 'Checking…' : null),
+                    ZbPinStatus(error: lockoutMessage ?? _error, busyLabel: _checking ? 'Checking…' : null),
                     const Spacer(),
                     ZbPinKeypad(
                       onDigit: _onDigit,

@@ -7,6 +7,7 @@ import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:another_telephony/telephony.dart'; // ← replaces telephony
 import 'sms_config.dart';
+import 'sms_notify_parser.dart';
 import 'sms_crypto_util.dart';
 
 const _notifChannelId = 'offlinepay_sms';
@@ -117,26 +118,11 @@ Future<void> _configureTts(FlutterTts tts) async {
   await tts.setPitch(1.0);
 }
 
-bool _isPendingNotifySms(String from, String body) {
-  return from.contains(kGatewayNumber.replaceAll('+', '')) &&
-      body.startsWith('PAY_PENDING#');
-}
+bool _isPendingNotifySms(String from, String body) =>
+    isFromGateway(from, kGatewayNumber) && extractPendingNotify(body) != null;
 
 /// PAY_PENDING#txId#amount#senderName — notify only; not a credit.
-Map<String, String>? _parsePendingNotify(String body) {
-  try {
-    final parts = body.trim().split('#');
-    if (parts.length < 4) return null;
-    if (parts[0] != 'PAY_PENDING') return null;
-    return {
-      'txId': parts[1],
-      'amount': parts[2],
-      'sender': parts.sublist(3).join('#'),
-    };
-  } catch (_) {
-    return null;
-  }
-}
+Map<String, String>? _parsePendingNotify(String body) => parsePendingNotify(body);
 
 class SmsPaymentEvents {
   static final _controller = StreamController<Map<String, String>>.broadcast();

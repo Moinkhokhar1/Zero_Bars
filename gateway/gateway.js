@@ -254,9 +254,14 @@ app.get('/health', async (_, res) => {
   res.json({ status: redisOk ? 'ok' : 'degraded', gateway: GATEWAY_NUMBER, redis: redisOk });
 });
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-  console.log(`OfflinePay SMS Gateway running on port ${PORT}`);
-  console.log(`Gateway number: ${GATEWAY_NUMBER}`);
-  console.log(`Twilio webhook URL: POST /sms/incoming (notify only; wallets settle on app sync)`);
-});
+// Only listen when run directly (`npm start`); tests import `app` instead.
+if (require.main === module) {
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => {
+    console.log(`OfflinePay SMS Gateway running on port ${PORT}`);
+    console.log(`Gateway number: ${GATEWAY_NUMBER}`);
+    console.log(`Twilio webhook URL: POST /sms/incoming (notify only; wallets settle on app sync)`);
+  });
+}
+
+module.exports = { app };

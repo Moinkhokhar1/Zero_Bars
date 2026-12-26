@@ -106,6 +106,48 @@ test("REPLAY: same txId twice, and same nonce under a new txId, only settle once
   });
 });
 
+test("nonces are per sender: two users may use the same nonce, one user may not reuse theirs", async () => {
+  seed();
+  addUser("carol", { balance: 0, offline: 50 });
+  await withServer(async (call) => {
+    const fromAlice = signed({ txId: "n-a", nonce: 555, amount: 5 });
+    const fromCarol = signed({ txId: "n-c", sender: "carol", nonce: 555, amount: 5 });
+    const r = await sync(call, "bob", [fromAlice, fromCarol]);
+    assert.deepEqual(r.json.results.map((x) => x.status), ["synced", "synced"]);
+
+    const reused = signed({ txId: "n-a2", nonce: 555, amount: 5 });
+    assert.equal((await sync(call, "bob", [reused])).json.results[0].status, "duplicate");
+    assert.equal(walletOf("bob").balance.toString(), "20");
+  });
+});
+
+test("a 63-bit nonce sent as a string settles, and its exact digits are what was signed", async () => {
+  seed();
+  await withServer(async (call) => {
+    const big = "9223372036854775807"; // 2^63 - 1, far beyond JS's safe integer range
+    const tx = signed({ txId: "big-1", nonce: big });
+    assert.equal((await sync(call, "bob", [tx])).json.results[0].status, "synced");
+    assert.equal(fake._db.transactions[0].nonce, 9223372036854775807n);
+  });
+});
+
+test("nonces JavaScript cannot represent exactly, or the column cannot hold, are rejected", async () => {
+  seed();
+  await withServer(async (call) => {
+    const r = await sync(call, "bob", [
+      signed({ txId: "n1", nonce: 9007199254740993 }),            // number > 2^53: digits already lost
+      signed({ txId: "n2", nonce: "9223372036854775808" }),       // 2^63: too big for BigInt column
+      signed({ txId: "n3", nonce: "0x10" }),                      // BigInt() would accept hex
+      signed({ txId: "n4", nonce: " 5 " }),                       // ...and whitespace
+      signed({ txId: "n5", nonce: -1 }),
+      signed({ txId: "n6", nonce: 1.5 }),
+      signed({ txId: "n7", nonce: "" }),
+    ]);
+    assert.deepEqual(r.json.results.map((x) => x.status), Array(7).fill("invalid_transaction"));
+    assert.equal(fake._db.transactions.length, 0);
+  });
+});
+
 test("duplicate txIds inside one batch settle once", async () => {
   seed();
   await withServer(async (call) => {
