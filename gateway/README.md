@@ -40,3 +40,18 @@ text the receiver and sender through Twilio (using trial units).
 ## Automated tests
 `npm test` runs the gateway against fakes for Twilio, Redis and the backend: signature checking, HMAC checking,
 duplicates, expiry, rate limiting, and name sanitising. No Twilio account is needed.
+
+## When something does not work
+Read the gateway log first. Each failed Twilio send prints the error code and what it means.
+
+| You see | Meaning and fix |
+|---|---|
+| `[SMS FAIL] ... 21608` | Trial account: that phone is not verified. Console -> Verified Caller IDs. |
+| `[SMS FAIL] ... 21408` | Twilio is not allowed to text that country. Enable India in Messaging -> Settings -> Geo permissions. |
+| `[SMS FAIL] ... 21211` | The phone number stored for the user is not valid E.164. |
+| `[UNVERIFIED] missing_key` | The sender's app never uploaded its SMS key. Open the app once while online (it syncs the key). |
+| `[UNVERIFIED] bad_hmac` | The key on the phone and on the server differ (reinstall or a second account). Open the app online to re-sync. |
+| `Payment expired` reply | The phone's clock is more than 10 minutes off, or the text was delayed. |
+| 403 from `/sms/incoming` in the log | `PUBLIC_BASE_URL` or `TWILIO_AUTH_TOKEN` does not match what Twilio is using. |
+| The receiver's phone gets the text in the SMS app but the ZeroBars app says nothing | The app ignored it. Run `flutter run` and look for "Ignored a PAY_PENDING text from ...". Compare that sender with `GATEWAY_NUMBER` (operators can replace the sender of international SMS). Also check the app has SMS permission and the foreground service notification is showing. |
+| The sender gets a `FAILED#` text | The receiver could not be texted (see the Twilio error above). Nothing is lost: the payment still settles when the app syncs. The app does not yet resend the SMS automatically. |

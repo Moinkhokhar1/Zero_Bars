@@ -15,6 +15,17 @@
         android:name="id.flutter.flutter_background_service.BackgroundService"
         android:foregroundServiceType="dataSync"
         android:exported="true"/>
+        <!-- Required by another_telephony to receive incoming SMS (the payment
+             notifications from the gateway). Without this the app never sees any
+             incoming text, so the receiver is never told. -->
+        <receiver
+            android:name="com.shounakmulay.telephony.sms.IncomingSmsReceiver"
+            android:permission="android.permission.BROADCAST_SMS"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.provider.Telephony.SMS_RECEIVED"/>
+            </intent-filter>
+        </receiver>
         <activity
             android:name=".MainActivity"
             android:exported="true"

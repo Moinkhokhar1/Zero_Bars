@@ -1,0 +1,366 @@
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/CHANGES-twilio-review.md b/CHANGES-twilio-review.md
+--- a/CHANGES-twilio-review.md	1970-01-01 00:00:00.000000000 +0000
++++ b/CHANGES-twilio-review.md	2026-12-26 14:54:09.907254986 +0000
+@@ -0,0 +1,30 @@
++# Review of the Twilio workflow (offline payment -> SMS to Twilio -> gateway -> SMS to receiver)
++
++Found and fixed
++1. App (AndroidManifest.xml): the plugin's `IncomingSmsReceiver` was not registered. The another_telephony README
++   requires it, and without it the receiver's app never sees any incoming SMS, so the receiver was never told.
++   (Needs a device test; I could not run Android here.)
++2. Gateway: if Twilio could not text the receiver (the usual case on a trial: unverified number, error 21608) the
++   gateway still told the sender "was notified", and kept the 24h duplicate lock, so a retry was refused as "already
++   notified". It now tells the sender the truth and releases the lock so the same payment can be retried.
++3. Gateway: a receiver with no phone number on file got the same false "was notified" receipt. Now the sender is told
++   the receiver was not texted (the payment still settles on sync).
++4. Gateway: replies are now TwiML (`text/xml`), as Twilio expects, instead of `text/html`.
++5. Gateway: startup validation. It now names every missing variable, requires an E.164 `GATEWAY_NUMBER`, and strips a
++   trailing "/" from `PUBLIC_BASE_URL` (which would make every request fail signature validation).
++6. Gateway: failed Twilio sends now log the error code with its meaning (21608, 21408, 21211, 21610, 21614).
++7. App: ignoring a notification because of the sender number now prints why, to help debug operator sender rewriting.
++8. README: troubleshooting table.
++
++Checked and fine
++- HMAC: the app (`SmsCryptoUtil`) and the gateway build the same string, `txId:senderId:receiverId:amount:timestamp`,
++  use HMAC-SHA256, hex, first 32 characters, timestamp in seconds. Amount is sent as text so both sides agree.
++- Server: `/users/:id/sms-key` and `/notify-info` require the gateway key (constant-time compare) and are rate limited;
++  phone numbers are stored as E.164, which Twilio needs.
++- Multipart: the payload is about 164 characters with UUID ids, so the app sends it as a multipart SMS.
++
++Not fixed / unverifiable here
++- Whether operators rewrite the sender of Twilio's international SMS to India (the app only trusts the gateway number).
++- The app does not resend the SMS if the first attempt or the gateway notification fails.
++- The first offline payment before the SMS key has ever synced online will be "unverified".
++- `twilio-trial.patch` in the repo root is a leftover and can be deleted.
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/gateway/README.md b/gateway/README.md
+--- a/gateway/README.md	2026-12-25 08:50:53.000000000 +0000
++++ b/gateway/README.md	2026-12-26 14:54:09.904117656 +0000
+@@ -40,3 +40,18 @@
+ ## Automated tests
+ `npm test` runs the gateway against fakes for Twilio, Redis and the backend: signature checking, HMAC checking,
+ duplicates, expiry, rate limiting, and name sanitising. No Twilio account is needed.
++
++## When something does not work
++Read the gateway log first. Each failed Twilio send prints the error code and what it means.
++
++| You see | Meaning and fix |
++|---|---|
++| `[SMS FAIL] ... 21608` | Trial account: that phone is not verified. Console -> Verified Caller IDs. |
++| `[SMS FAIL] ... 21408` | Twilio is not allowed to text that country. Enable India in Messaging -> Settings -> Geo permissions. |
++| `[SMS FAIL] ... 21211` | The phone number stored for the user is not valid E.164. |
++| `[UNVERIFIED] missing_key` | The sender's app never uploaded its SMS key. Open the app once while online (it syncs the key). |
++| `[UNVERIFIED] bad_hmac` | The key on the phone and on the server differ (reinstall or a second account). Open the app online to re-sync. |
++| `Payment expired` reply | The phone's clock is more than 10 minutes off, or the text was delayed. |
++| 403 from `/sms/incoming` in the log | `PUBLIC_BASE_URL` or `TWILIO_AUTH_TOKEN` does not match what Twilio is using. |
++| The receiver's phone gets the text in the SMS app but the ZeroBars app says nothing | The app ignored it. Run `flutter run` and look for "Ignored a PAY_PENDING text from ...". Compare that sender with `GATEWAY_NUMBER` (operators can replace the sender of international SMS). Also check the app has SMS permission and the foreground service notification is showing. |
++| The sender gets a `FAILED#` text | The receiver could not be texted (see the Twilio error above). Nothing is lost: the payment still settles when the app syncs. The app does not yet resend the SMS automatically. |
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/gateway/gateway.js b/gateway/gateway.js
+--- a/gateway/gateway.js	2026-12-25 08:50:53.000000000 +0000
++++ b/gateway/gateway.js	2026-12-26 14:53:44.290879071 +0000
+@@ -12,16 +12,36 @@
+ 
+ const BACKEND_URL = process.env.BACKEND_API_URL;
+ const BACKEND_KEY = process.env.BACKEND_API_KEY;
+-const PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL;
++// No trailing slash: Twilio signs the exact URL, and a stray "/" makes every request fail validation.
++const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
+ const GATEWAY_NUMBER = process.env.GATEWAY_NUMBER || process.env.TWILIO_PHONE_NUMBER;
+ const SMS_MAX_AGE_SECONDS = parseInt(process.env.SMS_MAX_AGE_SECONDS || '600', 10);
+ const UNVERIFIED_MAX_PER_FROM = parseInt(process.env.UNVERIFIED_SMS_MAX_PER_FROM || '3', 10);
+ const UNVERIFIED_WINDOW_SECONDS = parseInt(process.env.UNVERIFIED_SMS_WINDOW_SECONDS || '600', 10);
+ 
+-if (!PUBLIC_BASE_URL) {
+-  console.error('FATAL: PUBLIC_BASE_URL is not set — Twilio signature verification cannot work without it.');
++// Fail at startup with the full list, instead of failing later on the first payment.
++const missing = [
++  ['TWILIO_ACCOUNT_SID', process.env.TWILIO_ACCOUNT_SID],
++  ['TWILIO_AUTH_TOKEN', process.env.TWILIO_AUTH_TOKEN],
++  ['GATEWAY_NUMBER (or TWILIO_PHONE_NUMBER)', GATEWAY_NUMBER],
++  ['PUBLIC_BASE_URL', PUBLIC_BASE_URL],
++  ['BACKEND_API_URL', BACKEND_URL],
++  ['BACKEND_API_KEY', BACKEND_KEY],
++]
++  .filter(([, value]) => !value)
++  .map(([name]) => name);
++
++if (missing.length > 0) {
++  console.error(`FATAL: missing environment variables: ${missing.join(', ')}. See .env.example.`);
++  process.exit(1);
++}
++if (!/^\+[1-9]\d{7,14}$/.test(GATEWAY_NUMBER)) {
++  console.error(`FATAL: GATEWAY_NUMBER must be in E.164 format, like +14155550123 (got "${GATEWAY_NUMBER}").`);
+   process.exit(1);
+ }
++if (!process.env.REDIS_URL) {
++  console.warn('[WARN] REDIS_URL is not set; using redis://localhost:6379');
++}
+ 
+ const twilioClient = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
+ 
+@@ -64,11 +84,16 @@
+ 
+   if (!valid) {
+     console.warn(`[SMS] Rejected request with invalid/missing Twilio signature from ${req.ip}`);
+-    return res.status(403).send('<Response></Response>');
++    return twiml(res, 403);
+   }
+   next();
+ }
+ 
++// Twilio expects TwiML (XML) back from a messaging webhook.
++function twiml(res, status = 200) {
++  return res.status(status).type('text/xml').send('<Response></Response>');
++}
++
+ function sanitizeSmsField(value) {
+   return String(value ?? '')
+     .replace(/#/g, ' ')
+@@ -84,24 +109,46 @@
+   console.log(`[SMS] From: ${from} | Body: ${body}`);
+ 
+   if (!body.startsWith('PAY#')) {
+-    return res.status(200).send('<Response></Response>');
++    return twiml(res);
+   }
+ 
+   try {
+     const result = await processPaymentSms(from, body);
+ 
+     if (result.kind === 'verified') {
+-      if (result.receiverPhone) {
+-        await sendSms(
++      // The receipt must only say "notified" if the receiver really was texted.
++      let notified = false;
++      let problem = null;
++
++      if (!result.receiverPhone) {
++        problem = 'no_phone';
++      } else {
++        const sentToReceiver = await sendSms(
+           result.receiverPhone,
+           `PAY_PENDING#${result.txId}#${result.amount}#${sanitizeSmsField(result.senderName)}`
+         );
++        notified = sentToReceiver.ok;
++        if (!notified) problem = 'send_failed';
++      }
++
++      if (notified) {
++        await sendSms(
++          from,
++          `RECEIPT#Offline payment of Rs.${result.amount} to ${sanitizeSmsField(result.receiverName)} was notified. Money moves when you reconnect and the app syncs.`
++        );
++        console.log(`[OK] Pending notify: ${result.amount} ${result.senderName} → ${result.receiverName}`);
++      } else {
++        // Nobody was told, so let the sender try again instead of being refused
++        // as a "duplicate" for the next 24 hours.
++        await releaseNotify(result.txId);
++        await sendSms(
++          from,
++          problem === 'no_phone'
++            ? `RECEIPT#Your payment of Rs.${result.amount} is saved, but ${sanitizeSmsField(result.receiverName)} has no phone number on file so they were not texted. Money still moves when you reconnect and the app syncs.`
++            : 'FAILED#Could not text the receiver right now. Please try again. No money has moved.'
++        );
++        console.log(`[NOT NOTIFIED] ${problem} for tx ${result.txId}`);
+       }
+-      await sendSms(
+-        from,
+-        `RECEIPT#Offline payment of Rs.${result.amount} to ${sanitizeSmsField(result.receiverName)} was notified. Money moves when you reconnect and the app syncs.`
+-      );
+-      console.log(`[OK] Pending notify: ${result.amount} ${result.senderName} → ${result.receiverName}`);
+     } else if (result.kind === 'duplicate_notify') {
+       await sendSms(from, 'RECEIPT#This payment was already notified. No money has moved yet.');
+     } else if (result.kind === 'expired') {
+@@ -129,7 +176,7 @@
+     await sendSms(from, 'FAILED#Server error. Please try again.');
+   }
+ 
+-  res.status(200).send('<Response></Response>');
++  twiml(res);
+ });
+ 
+ async function fetchNotifyInfo(userId) {
+@@ -231,6 +278,16 @@
+   };
+ }
+ 
++// What the usual Twilio errors mean for this gateway.
++const SMS_ERROR_HINTS = {
++  21608: 'trial account: this number is not verified in the Twilio console',
++  21408: 'SMS geo-permissions: enable this country in the Twilio console',
++  21211: 'not a valid phone number (must be E.164, e.g. +919876543210)',
++  21610: 'the recipient replied STOP to this Twilio number',
++  21614: 'not a mobile number that can receive SMS',
++};
++
++/** Sends an SMS. Never throws; returns { ok, code } so callers can react. */
+ async function sendSms(to, message) {
+   try {
+     await twilioClient.messages.create({
+@@ -239,8 +296,11 @@
+       to: to,
+     });
+     console.log(`[SMS SENT] To: ${to} | ${message}`);
++    return { ok: true };
+   } catch (err) {
+-    console.error(`[SMS FAIL] To: ${to} | ${err.message}`);
++    const hint = SMS_ERROR_HINTS[err.code];
++    console.error(`[SMS FAIL] To: ${to} | ${err.code ?? ''} ${err.message}${hint ? ` (${hint})` : ''}`);
++    return { ok: false, code: err.code };
+   }
+ }
+ 
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/gateway/test/gateway.test.js b/gateway/test/gateway.test.js
+--- a/gateway/test/gateway.test.js	2026-12-25 08:50:53.000000000 +0000
++++ b/gateway/test/gateway.test.js	2026-12-26 14:53:38.964270541 +0000
+@@ -3,6 +3,9 @@
+ const crypto = require('crypto');
+ const Module = require('module');
+ const express = require('express');
++const path = require('path');
++const os = require('os');
++const { spawnSync } = require('child_process');
+ const realTwilio = require('twilio');
+ 
+ const AUTH_TOKEN = 'test-auth-token';
+@@ -12,6 +15,7 @@
+ 
+ // ---- fakes: no Redis server, no Twilio network -----------------------------
+ const sent = [];
++const failFor = new Map(); // recipient -> Twilio error code to simulate
+ const redisData = new Map();
+ 
+ class FakeRedis {
+@@ -37,7 +41,17 @@
+   if (request === 'twilio') {
+     // Real signature validation, fake message sending.
+     const factory = () => ({
+-      messages: { create: async (message) => { sent.push(message); return { sid: 'SM_TEST' }; } },
++      messages: {
++        create: async (message) => {
++          if (failFor.has(message.to)) {
++            const err = new Error('simulated Twilio failure');
++            err.code = failFor.get(message.to);
++            throw err;
++          }
++          sent.push(message);
++          return { sid: 'SM_TEST' };
++        },
++      },
+     });
+     factory.validateRequest = realTwilio.validateRequest;
+     return factory;
+@@ -93,6 +107,7 @@
+ 
+ test.beforeEach(() => {
+   sent.length = 0;
++  failFor.clear();
+   redisData.clear();
+   resetUsers();
+ });
+@@ -207,6 +222,67 @@
+   assert.equal(textsTo('+919000000001').length, 3); // default limit of 3 per window
+ });
+ 
++test('if Twilio cannot text the receiver (trial: unverified number), the sender is told it FAILED and can retry', async () => {
++  failFor.set('+919000000002', 21608); // Twilio error: unverified number on a trial account
++  const params = { From: '+919000000001', Body: payload() };
++
++  await postSms(params);
++  assert.deepEqual(textsTo('+919000000002'), []);
++  const reply = textsTo('+919000000001');
++  assert.equal(reply.length, 1);
++  assert.match(reply[0], /^FAILED#/);
++  assert.ok(!/notified/.test(reply[0]), 'must not claim the receiver was notified');
++
++  // Verify the number in Twilio, then the SAME payment must go through (not "already notified").
++  failFor.clear();
++  sent.length = 0;
++  await postSms(params);
++  assert.deepEqual(textsTo('+919000000002'), ['PAY_PENDING#tx-1#10.00#Alice']);
++  assert.match(textsTo('+919000000001')[0], /^RECEIPT#Offline payment of Rs\.10\.00 to Bob was notified/);
++});
++
++test('a receiver with no phone on file is not texted, and the sender is told so honestly', async () => {
++  users.bob.phone = null;
++  await postSms({ From: '+919000000001', Body: payload() });
++
++  assert.equal(sent.filter((m) => m.body.startsWith('PAY_PENDING')).length, 0);
++  const reply = textsTo('+919000000001');
++  assert.equal(reply.length, 1);
++  assert.match(reply[0], /no phone number on file/);
++  assert.ok(!/was notified/.test(reply[0]));
++});
++
++test('webhook answers are TwiML (text/xml), including the 403', async () => {
++  const ok = await postSms({ From: '+919000000001', Body: 'hello' });
++  const rejected = await postSms({ From: '+919000000001', Body: 'hello' }, 'bad');
++  assert.match(ok.headers.get('content-type'), /xml/);
++  assert.match(rejected.headers.get('content-type'), /xml/);
++  assert.equal(await ok.text(), '<Response></Response>');
++});
++
++test('the gateway refuses to start with missing or malformed configuration', () => {
++  const run = (env) =>
++    spawnSync(process.execPath, [path.join(__dirname, '..', 'gateway.js')], {
++      env: { PATH: process.env.PATH, ...env },
++      cwd: os.tmpdir(), // so a developer's real .env is not picked up
++      encoding: 'utf8',
++      timeout: 15000,
++    });
++
++  const empty = run({});
++  assert.equal(empty.status, 1);
++  for (const name of ['TWILIO_ACCOUNT_SID', 'TWILIO_AUTH_TOKEN', 'GATEWAY_NUMBER', 'PUBLIC_BASE_URL', 'BACKEND_API_URL', 'BACKEND_API_KEY']) {
++    assert.ok(empty.stderr.includes(name), `names ${name}`);
++  }
++
++  const badNumber = run({
++    TWILIO_ACCOUNT_SID: 'AC' + '0'.repeat(32), TWILIO_AUTH_TOKEN: 'x', GATEWAY_NUMBER: '4155550123',
++    PUBLIC_BASE_URL: PUBLIC, BACKEND_API_URL: 'http://localhost:1', BACKEND_API_KEY: 'k',
++  });
++  assert.equal(badNumber.status, 1);
++  assert.match(badNumber.stderr, /E\.164/);
++});
++
+ test('health endpoint reports ok', async () => {
+   const res = await fetch(`http://127.0.0.1:${gatewayPort}/health`);
+   assert.equal((await res.json()).status, 'ok');
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/zerobars/android/app/src/main/AndroidManifest.xml b/zerobars/android/app/src/main/AndroidManifest.xml
+--- a/zerobars/android/app/src/main/AndroidManifest.xml	2026-12-20 05:41:14.000000000 +0000
++++ b/zerobars/android/app/src/main/AndroidManifest.xml	2026-12-26 14:54:09.903247387 +0000
+@@ -15,6 +15,17 @@
+         android:name="id.flutter.flutter_background_service.BackgroundService"
+         android:foregroundServiceType="dataSync"
+         android:exported="true"/>
++        <!-- Required by another_telephony to receive incoming SMS (the payment
++             notifications from the gateway). Without this the app never sees any
++             incoming text, so the receiver is never told. -->
++        <receiver
++            android:name="com.shounakmulay.telephony.sms.IncomingSmsReceiver"
++            android:permission="android.permission.BROADCAST_SMS"
++            android:exported="true">
++            <intent-filter>
++                <action android:name="android.provider.Telephony.SMS_RECEIVED"/>
++            </intent-filter>
++        </receiver>
+         <activity
+             android:name=".MainActivity"
+             android:exported="true"
+diff -ruN '--exclude=node_modules' '--exclude=package-lock.json' b1/zerobars/lib/sms_payment/sms_listener_service.dart b/zerobars/lib/sms_payment/sms_listener_service.dart
+--- a/zerobars/lib/sms_payment/sms_listener_service.dart	2026-12-25 08:50:53.000000000 +0000
++++ b/zerobars/lib/sms_payment/sms_listener_service.dart	2026-12-26 14:54:09.903723800 +0000
+@@ -93,6 +93,14 @@
+             'sender': sender,
+           });
+         }
++      } else if (extractPendingNotify(body) != null) {
++        // Looks like a payment notification but not from the gateway number.
++        // Mobile operators can replace the sender of international SMS, so
++        // compare this with the sender your SMS app shows for the same text.
++        debugPrint(
++          'Ignored a PAY_PENDING text from "$from" (gateway number is '
++          '"$kGatewayNumber").',
++        );
+       }
+     },
+     listenInBackground: true,

@@ -12,15 +12,35 @@ app.use(bodyParser.json());
 
 const BACKEND_URL = process.env.BACKEND_API_URL;
 const BACKEND_KEY = process.env.BACKEND_API_KEY;
-const PUBLIC_BASE_URL = process.env.PUBLIC_BASE_URL;
+// No trailing slash: Twilio signs the exact URL, and a stray "/" makes every request fail validation.
+const PUBLIC_BASE_URL = (process.env.PUBLIC_BASE_URL || '').replace(/\/+$/, '');
 const GATEWAY_NUMBER = process.env.GATEWAY_NUMBER || process.env.TWILIO_PHONE_NUMBER;
 const SMS_MAX_AGE_SECONDS = parseInt(process.env.SMS_MAX_AGE_SECONDS || '600', 10);
 const UNVERIFIED_MAX_PER_FROM = parseInt(process.env.UNVERIFIED_SMS_MAX_PER_FROM || '3', 10);
 const UNVERIFIED_WINDOW_SECONDS = parseInt(process.env.UNVERIFIED_SMS_WINDOW_SECONDS || '600', 10);
 
-if (!PUBLIC_BASE_URL) {
-  console.error('FATAL: PUBLIC_BASE_URL is not set — Twilio signature verification cannot work without it.');
+// Fail at startup with the full list, instead of failing later on the first payment.
+const missing = [
+  ['TWILIO_ACCOUNT_SID', process.env.TWILIO_ACCOUNT_SID],
+  ['TWILIO_AUTH_TOKEN', process.env.TWILIO_AUTH_TOKEN],
+  ['GATEWAY_NUMBER (or TWILIO_PHONE_NUMBER)', GATEWAY_NUMBER],
+  ['PUBLIC_BASE_URL', PUBLIC_BASE_URL],
+  ['BACKEND_API_URL', BACKEND_URL],
+  ['BACKEND_API_KEY', BACKEND_KEY],
+]
+  .filter(([, value]) => !value)
+  .map(([name]) => name);
+
+if (missing.length > 0) {
+  console.error(`FATAL: missing environment variables: ${missing.join(', ')}. See .env.example.`);
   process.exit(1);
+}
+if (!/^\+[1-9]\d{7,14}$/.test(GATEWAY_NUMBER)) {
+  console.error(`FATAL: GATEWAY_NUMBER must be in E.164 format, like +14155550123 (got "${GATEWAY_NUMBER}").`);
+  process.exit(1);
+}
+if (!process.env.REDIS_URL) {
+  console.warn('[WARN] REDIS_URL is not set; using redis://localhost:6379');
 }
 
 const twilioClient = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
@@ -64,9 +84,14 @@ function verifyTwilioSignature(req, res, next) {
 
   if (!valid) {
     console.warn(`[SMS] Rejected request with invalid/missing Twilio signature from ${req.ip}`);
-    return res.status(403).send('<Response></Response>');
+    return twiml(res, 403);
   }
   next();
+}
+
+// Twilio expects TwiML (XML) back from a messaging webhook.
+function twiml(res, status = 200) {
+  return res.status(status).type('text/xml').send('<Response></Response>');
 }
 
 function sanitizeSmsField(value) {
@@ -84,24 +109,46 @@ app.post('/sms/incoming', verifyTwilioSignature, async (req, res) => {
   console.log(`[SMS] From: ${from} | Body: ${body}`);
 
   if (!body.startsWith('PAY#')) {
-    return res.status(200).send('<Response></Response>');
+    return twiml(res);
   }
 
   try {
     const result = await processPaymentSms(from, body);
 
     if (result.kind === 'verified') {
-      if (result.receiverPhone) {
-        await sendSms(
+      // The receipt must only say "notified" if the receiver really was texted.
+      let notified = false;
+      let problem = null;
+
+      if (!result.receiverPhone) {
+        problem = 'no_phone';
+      } else {
+        const sentToReceiver = await sendSms(
           result.receiverPhone,
           `PAY_PENDING#${result.txId}#${result.amount}#${sanitizeSmsField(result.senderName)}`
         );
+        notified = sentToReceiver.ok;
+        if (!notified) problem = 'send_failed';
       }
-      await sendSms(
-        from,
-        `RECEIPT#Offline payment of Rs.${result.amount} to ${sanitizeSmsField(result.receiverName)} was notified. Money moves when you reconnect and the app syncs.`
-      );
-      console.log(`[OK] Pending notify: ${result.amount} ${result.senderName} → ${result.receiverName}`);
+
+      if (notified) {
+        await sendSms(
+          from,
+          `RECEIPT#Offline payment of Rs.${result.amount} to ${sanitizeSmsField(result.receiverName)} was notified. Money moves when you reconnect and the app syncs.`
+        );
+        console.log(`[OK] Pending notify: ${result.amount} ${result.senderName} → ${result.receiverName}`);
+      } else {
+        // Nobody was told, so let the sender try again instead of being refused
+        // as a "duplicate" for the next 24 hours.
+        await releaseNotify(result.txId);
+        await sendSms(
+          from,
+          problem === 'no_phone'
+            ? `RECEIPT#Your payment of Rs.${result.amount} is saved, but ${sanitizeSmsField(result.receiverName)} has no phone number on file so they were not texted. Money still moves when you reconnect and the app syncs.`
+            : 'FAILED#Could not text the receiver right now. Please try again. No money has moved.'
+        );
+        console.log(`[NOT NOTIFIED] ${problem} for tx ${result.txId}`);
+      }
     } else if (result.kind === 'duplicate_notify') {
       await sendSms(from, 'RECEIPT#This payment was already notified. No money has moved yet.');
     } else if (result.kind === 'expired') {
@@ -129,7 +176,7 @@ app.post('/sms/incoming', verifyTwilioSignature, async (req, res) => {
     await sendSms(from, 'FAILED#Server error. Please try again.');
   }
 
-  res.status(200).send('<Response></Response>');
+  twiml(res);
 });
 
 async function fetchNotifyInfo(userId) {
@@ -231,6 +278,16 @@ async function processPaymentSms(fromPhone, smsBody) {
   };
 }
 
+// What the usual Twilio errors mean for this gateway.
+const SMS_ERROR_HINTS = {
+  21608: 'trial account: this number is not verified in the Twilio console',
+  21408: 'SMS geo-permissions: enable this country in the Twilio console',
+  21211: 'not a valid phone number (must be E.164, e.g. +919876543210)',
+  21610: 'the recipient replied STOP to this Twilio number',
+  21614: 'not a mobile number that can receive SMS',
+};
+
+/** Sends an SMS. Never throws; returns { ok, code } so callers can react. */
 async function sendSms(to, message) {
   try {
     await twilioClient.messages.create({
@@ -239,8 +296,11 @@ async function sendSms(to, message) {
       to: to,
     });
     console.log(`[SMS SENT] To: ${to} | ${message}`);
+    return { ok: true };
   } catch (err) {
-    console.error(`[SMS FAIL] To: ${to} | ${err.message}`);
+    const hint = SMS_ERROR_HINTS[err.code];
+    console.error(`[SMS FAIL] To: ${to} | ${err.code ?? ''} ${err.message}${hint ? ` (${hint})` : ''}`);
+    return { ok: false, code: err.code };
   }
 }
 

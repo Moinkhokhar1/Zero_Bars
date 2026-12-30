@@ -93,6 +93,14 @@ Future<void> _onServiceStart(ServiceInstance service) async {
             'sender': sender,
           });
         }
+      } else if (extractPendingNotify(body) != null) {
+        // Looks like a payment notification but not from the gateway number.
+        // Mobile operators can replace the sender of international SMS, so
+        // compare this with the sender your SMS app shows for the same text.
+        debugPrint(
+          'Ignored a PAY_PENDING text from "$from" (gateway number is '
+          '"$kGatewayNumber").',
+        );
       }
     },
     listenInBackground: true,
